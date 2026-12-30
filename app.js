@@ -414,6 +414,8 @@
   }
 
   const DESKEW_HIT_RADIUS_PX = 38;
+  const DESKEW_COORD_MIN = -0.20;
+  const DESKEW_COORD_MAX = 1.20;
   const HANDLE_LABELS = ['左上', '右上', '右下', '左下', '上曲率', '右曲率', '下曲率', '左曲率'];
 
   function syncDeskewSubModeUI() {
@@ -422,68 +424,102 @@
     els.btnModeQuad4.classList.toggle('active', !isCoons);
     els.btnStraightenEdges.classList.toggle('hidden', !isCoons);
     els.deskewHint.innerHTML = isCoons
-      ? '<strong>透视与曲面展平模式（Coons 曲面）：</strong>拖动<strong>绿色圆点</strong>对齐试卷四角、拖动<strong>琥珀色菱形中点</strong>贴合卷曲/拱起书脊边缘（拖动时自动弹出 <strong>3× 十字放大镜</strong>精准对位），再点击<strong>「✓ 应用展平并洗卷」</strong>即可拉直展平。'
-      : '<strong>四点平面回正模式（单应性矫正）：</strong>拖动四个<strong>绿色圆点</strong>对齐平整斜拍试卷四角（拖动时自动弹出 <strong>3× 十字放大镜</strong>精准对位），再点击<strong>「✓ 应用展平并洗卷」</strong>即可矫正为矩形。';
+      ? '<strong>透视与曲面展平模式（Coons 曲面）：</strong>拖动<strong>绿色圆点</strong>对齐试卷四角、拖动<strong>琥珀色菱形中点</strong>贴合卷曲边缘（<strong>支持向外拖出图像边界</strong>，超出区域自动补齐纯白纸边，拖动时弹出 <strong>3× 十字放大镜</strong>），再点击<strong>「✓ 应用展平并洗卷」</strong>。'
+      : '<strong>四点平面回正模式（单应性矫正）：</strong>拖动四个<strong>绿色圆点</strong>对齐斜拍试卷四角（<strong>支持向外拖出图像边界</strong>自动补白，拖动时弹出 <strong>3× 十字放大镜</strong>），再点击<strong>「✓ 应用展平并洗卷」</strong>即可矫正为矩形。';
   }
 
-  function drawLoupeOnOverlay(ctx, dispW, dispH, handleIdx, hx, hy) {
+  function drawLoupeOnOverlay(ctx, ovW, ovH, photoOffX, photoOffY, photoW, photoH, handleIdx, hx, hy) {
     const R = 64; // 128px circular 3x magnifier loupe
     const dia = R * 2;
     const isMid = handleIdx >= 4;
     const accentColor = isMid ? '#D97706' : '#059669';
 
     // Position cleanly above the dragged handle so finger/cursor never blocks it;
-    // flip below if near the top edge, and clamp horizontally within canvas bounds.
-    let lx = Math.max(R + 8, Math.min(dispW - R - 8, hx));
+    // flip below if near the top edge, and clamp horizontally within overlay bounds.
+    let lx = Math.max(R + 8, Math.min(ovW - R - 8, hx));
     let ly = hy - R - 34;
     if (ly - R < 8) {
-      ly = Math.min(dispH - R - 8, hy + R + 34);
+      ly = Math.min(ovH - R - 8, hy + R + 34);
     }
 
     const srcW = els.canvasDeskew.width;
     const srcH = els.canvasDeskew.height;
-    if (srcW < 2 || srcH < 2) return;
+    if (srcW < 2 || srcH < 2 || photoW < 2 || photoH < 2) return;
 
-    const sxCenter = (hx / Math.max(1, dispW)) * srcW;
-    const syCenter = (hy / Math.max(1, dispH)) * srcH;
+    const scaleX = srcW / photoW;
+    const scaleY = srcH / photoH;
+    const sxCenter = (hx - photoOffX) * scaleX;
+    const syCenter = (hy - photoOffY) * scaleY;
     // 3x magnification relative to display scale
     const zoom = 3;
-    const sampleW = (dia / zoom) * (srcW / Math.max(1, dispW));
-    const sampleH = (dia / zoom) * (srcH / Math.max(1, dispH));
+    const sampleW = (dia / zoom) * scaleX;
+    const sampleH = (dia / zoom) * scaleY;
+    const sx0 = sxCenter - sampleW * 0.5;
+    const sy0 = syCenter - sampleH * 0.5;
 
     ctx.save();
     // Drop shadow behind loupe
-    ctx.shadowColor = 'rgba(17, 24, 39, 0.34)';
+    ctx.shadowColor = 'rgba(15, 23, 42, 0.42)';
     ctx.shadowBlur = 16;
     ctx.shadowOffsetY = 5;
     ctx.beginPath();
     ctx.arc(lx, ly, R, 0, Math.PI * 2);
-    ctx.fillStyle = '#FFFFFF';
+    ctx.fillStyle = '#1E293B';
     ctx.fill();
     ctx.restore();
 
-    // Clip and draw magnified source pixels
+    // Clip and draw magnified workspace + source pixels (handles out-of-bounds accurately!)
     ctx.save();
     ctx.beginPath();
     ctx.arc(lx, ly, R - 1, 0, Math.PI * 2);
     ctx.clip();
 
-    ctx.fillStyle = '#F3F4F6';
+    // Neutral dark-slate padded workspace background inside loupe
+    ctx.fillStyle = '#1E293B';
     ctx.fillRect(lx - R, ly - R, dia, dia);
 
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(
-      els.canvasDeskew,
-      sxCenter - sampleW * 0.5,
-      syCenter - sampleH * 0.5,
-      sampleW,
-      sampleH,
-      lx - R,
-      ly - R,
-      dia,
-      dia
-    );
+    // Subtle workspace grid inside loupe for spatial orientation outside photo edge
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.16)';
+    ctx.lineWidth = 1;
+    const gridStep = 16;
+    for (let gx = Math.floor((lx - R) / gridStep) * gridStep; gx <= lx + R; gx += gridStep) {
+      ctx.beginPath();
+      ctx.moveTo(gx, ly - R);
+      ctx.lineTo(gx, ly + R);
+      ctx.stroke();
+    }
+    for (let gy = Math.floor((ly - R) / gridStep) * gridStep; gy <= ly + R; gy += gridStep) {
+      ctx.beginPath();
+      ctx.moveTo(lx - R, gy);
+      ctx.lineTo(lx + R, gy);
+      ctx.stroke();
+    }
+
+    // Intersect desired sample rect with valid source image bounds [0, 0, srcW, srcH]
+    const ix0 = Math.max(0, sx0);
+    const iy0 = Math.max(0, sy0);
+    const ix1 = Math.min(srcW, sx0 + sampleW);
+    const iy1 = Math.min(srcH, sy0 + sampleH);
+
+    if (ix1 > ix0 && iy1 > iy0) {
+      const dx0 = (lx - R) + ((ix0 - sx0) / sampleW) * dia;
+      const dy0 = (ly - R) + ((iy0 - sy0) / sampleH) * dia;
+      const dw = ((ix1 - ix0) / sampleW) * dia;
+      const dh = ((iy1 - iy0) / sampleH) * dia;
+
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(
+        els.canvasDeskew,
+        ix0, iy0, ix1 - ix0, iy1 - iy0,
+        dx0, dy0, dw, dh
+      );
+
+      // Crisp hairline marking the actual photo boundary inside the loupe
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.65)';
+      ctx.lineWidth = 1.2;
+      ctx.strokeRect(dx0, dy0, dw, dh);
+    }
 
     // Subtle concentric reticle ring inside loupe
     ctx.strokeStyle = 'rgba(255, 255, 255, 0.65)';
@@ -544,14 +580,20 @@
   function renderDeskewOverlay(points8) {
     if (!points8 || points8.length < 4) return;
     const canvas = els.deskewOverlayCanvas;
-    const rect = els.canvasDeskew.getBoundingClientRect();
-    const dispW = rect.width || els.canvasDeskew.width || 600;
-    const dispH = rect.height || els.canvasDeskew.height || 800;
-    if (dispW < 2 || dispH < 2) return;
+    const ovRect = els.deskewOverlay.getBoundingClientRect();
+    const photoRect = els.canvasDeskew.getBoundingClientRect();
+    const ovW = ovRect.width || photoRect.width || els.canvasDeskew.width || 600;
+    const ovH = ovRect.height || photoRect.height || els.canvasDeskew.height || 800;
+    const photoW = photoRect.width || els.canvasDeskew.width || ovW;
+    const photoH = photoRect.height || els.canvasDeskew.height || ovH;
+    if (ovW < 2 || ovH < 2 || photoW < 2 || photoH < 2) return;
+
+    const photoOffX = photoRect.left - ovRect.left;
+    const photoOffY = photoRect.top - ovRect.top;
 
     const dpr = Math.min(2.5, window.devicePixelRatio || 1);
-    const backingW = Math.round(dispW * dpr);
-    const backingH = Math.round(dispH * dpr);
+    const backingW = Math.round(ovW * dpr);
+    const backingH = Math.round(ovH * dpr);
     if (canvas.width !== backingW || canvas.height !== backingH) {
       canvas.width = backingW;
       canvas.height = backingH;
@@ -559,7 +601,7 @@
 
     const ctx = canvas.getContext('2d');
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, dispW, dispH);
+    ctx.clearRect(0, 0, ovW, ovH);
 
     const isCoons = state.deskewSubMode === 'coons8';
     const effNorm = isCoons
@@ -567,7 +609,10 @@
       : Deskew.makeDefaultPoints8(points8.slice(0, 4));
 
     const pts = effNorm.map(function (p) {
-      return { x: p.x * dispW, y: p.y * dispH };
+      return {
+        x: photoOffX + p.x * photoW,
+        y: photoOffY + p.y * photoH
+      };
     });
 
     const TL = pts[0], TR = pts[1], BR = pts[2], BL = pts[3];
@@ -578,23 +623,31 @@
     const cBot = Deskew.bezierControlFromMid(BL, BM, BR);
     const cLeft = Deskew.bezierControlFromMid(TL, LM, BL);
 
-    // 1. Dimmed outside mask via even-odd fill rule
+    // 1. Dimmed outside mask via even-odd fill rule (oversized outer rect handles out-of-bounds quads cleanly)
     ctx.save();
     ctx.beginPath();
-    ctx.rect(0, 0, dispW, dispH);
+    ctx.rect(-600, -600, ovW + 1200, ovH + 1200);
     ctx.moveTo(TL.x, TL.y);
     ctx.quadraticCurveTo(cTop.x, cTop.y, TR.x, TR.y);
     ctx.quadraticCurveTo(cRight.x, cRight.y, BR.x, BR.y);
     ctx.quadraticCurveTo(cBot.x, cBot.y, BL.x, BL.y);
     ctx.quadraticCurveTo(cLeft.x, cLeft.y, TL.x, TL.y);
     ctx.closePath();
-    ctx.fillStyle = 'rgba(17, 24, 39, 0.44)';
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.42)';
     ctx.fill('evenodd');
+    ctx.restore();
+
+    // Subtle dashed frame showing the exact original photo boundary
+    ctx.save();
+    ctx.strokeStyle = 'rgba(226, 232, 240, 0.35)';
+    ctx.lineWidth = 1;
+    ctx.setLineDash([4, 4]);
+    ctx.strokeRect(photoOffX + 0.5, photoOffY + 0.5, photoW - 1, photoH - 1);
     ctx.restore();
 
     // 2. Internal 4x4 curved Coons grid (shows curved paper lines straightening in real time)
     ctx.save();
-    ctx.strokeStyle = 'rgba(5, 150, 105, 0.45)';
+    ctx.strokeStyle = 'rgba(5, 150, 105, 0.48)';
     ctx.lineWidth = 1.25;
     ctx.setLineDash([5, 4]);
     const steps = 24;
@@ -605,8 +658,8 @@
       ctx.beginPath();
       for (let s = 0; s <= steps; s++) {
         const p = Deskew.evalCoonsPatch(effNorm, frac, s / steps);
-        const px = p.x * dispW;
-        const py = p.y * dispH;
+        const px = photoOffX + p.x * photoW;
+        const py = photoOffY + p.y * photoH;
         if (s === 0) ctx.moveTo(px, py);
         else ctx.lineTo(px, py);
       }
@@ -616,8 +669,8 @@
       ctx.beginPath();
       for (let s = 0; s <= steps; s++) {
         const p = Deskew.evalCoonsPatch(effNorm, s / steps, frac);
-        const px = p.x * dispW;
-        const py = p.y * dispH;
+        const px = photoOffX + p.x * photoW;
+        const py = photoOffY + p.y * photoH;
         if (s === 0) ctx.moveTo(px, py);
         else ctx.lineTo(px, py);
       }
@@ -680,7 +733,7 @@
       ctx.shadowOffsetY = 2;
       ctx.beginPath();
       ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
-      ctx.fillStyle = isActive ? 'rgba(5, 150, 105, 0.25)' : 'rgba(255, 255, 255, 0.88)';
+      ctx.fillStyle = isActive ? 'rgba(5, 150, 105, 0.25)' : 'rgba(255, 255, 255, 0.90)';
       ctx.fill();
       ctx.lineWidth = 3;
       ctx.strokeStyle = isActive ? '#047857' : '#059669';
@@ -697,12 +750,12 @@
 
       // Compact corner label pill
       const tag = HANDLE_LABELS[i];
-      const tagY = (i === 0 || i === 1) ? Math.max(14, p.y - r - 12) : Math.min(dispH - 14, p.y + r + 12);
-      const tagX = Math.max(22, Math.min(dispW - 22, p.x));
+      const tagY = (i === 0 || i === 1) ? Math.max(14, p.y - r - 12) : Math.min(ovH - 14, p.y + r + 12);
+      const tagX = Math.max(22, Math.min(ovW - 22, p.x));
       ctx.save();
       ctx.font = '600 10.5px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
       const tw = ctx.measureText(tag).width + 12;
-      ctx.fillStyle = 'rgba(17, 24, 39, 0.82)';
+      ctx.fillStyle = 'rgba(17, 24, 39, 0.84)';
       ctx.beginPath();
       ctx.roundRect(tagX - tw * 0.5, tagY - 9, tw, 18, 9);
       ctx.fill();
@@ -716,13 +769,13 @@
     // 6. Real-time 128px circular 3x magnifier loupe while dragging ANY handle
     if (state.activeDeskewHandle >= 0 && state.activeDeskewHandle < pts.length) {
       const hp = pts[state.activeDeskewHandle];
-      drawLoupeOnOverlay(ctx, dispW, dispH, state.activeDeskewHandle, hp.x, hp.y);
+      drawLoupeOnOverlay(ctx, ovW, ovH, photoOffX, photoOffY, photoW, photoH, state.activeDeskewHandle, hp.x, hp.y);
     }
   }
 
   function renderDeskewStage(autoDetectNow) {
     const page = getActivePage();
-    if (!page) return;
+    if (!page) return null;
 
     const totalAngle = page.deskewRot90 + page.deskewFineAngle;
     const rotatedPreview = Math.abs(totalAngle) > 1e-4
@@ -735,9 +788,10 @@
     }
     els.canvasDeskew.getContext('2d').drawImage(rotatedPreview, 0, 0);
 
+    let detectRes = null;
     if (!page.deskewPoints8 || autoDetectNow) {
-      const detectedQuad = Deskew.detectPaperQuad(els.canvasDeskew);
-      page.deskewPoints8 = Deskew.makeDefaultPoints8(detectedQuad);
+      detectRes = Deskew.detectPaperQuad(els.canvasDeskew);
+      page.deskewPoints8 = detectRes.points8;
     }
 
     els.deskewAngle.value = String(page.deskewFineAngle);
@@ -750,6 +804,7 @@
         renderDeskewOverlay(page.deskewPoints8);
       }
     });
+    return detectRes;
   }
 
   function applyDeskewToActivePage() {
@@ -1058,8 +1113,12 @@
       showToast('已拉直四条边缘（曲率已重置）');
     });
     els.btnDeskewAuto.addEventListener('click', function () {
-      renderDeskewStage(true);
-      showToast('已自动定位试卷四角，可拖动绿点/琥珀点微调');
+      const res = renderDeskewStage(true);
+      if (res && res.detected) {
+        showToast('已自动定位试卷边界与曲面弧度（可继续微调）');
+      } else {
+        showToast('当前图片已铺满画面，已重置为贴边框（可向外拖出画布）');
+      }
     });
     els.btnRotateLeft.addEventListener('click', function () {
       const page = getActivePage();
@@ -1141,8 +1200,8 @@
 
       e.stopPropagation();
       const rect = els.canvasDeskew.getBoundingClientRect();
-      const nx = Math.max(0.005, Math.min(0.995, (e.clientX - rect.left) / Math.max(1, rect.width)));
-      const ny = Math.max(0.005, Math.min(0.995, (e.clientY - rect.top) / Math.max(1, rect.height)));
+      const nx = Math.max(DESKEW_COORD_MIN, Math.min(DESKEW_COORD_MAX, (e.clientX - rect.left) / Math.max(1, rect.width)));
+      const ny = Math.max(DESKEW_COORD_MIN, Math.min(DESKEW_COORD_MAX, (e.clientY - rect.top) / Math.max(1, rect.height)));
       const idx = state.activeDeskewHandle;
 
       if (idx < 4) {
@@ -1163,8 +1222,8 @@
           for (let k = 0; k < adj.length; k++) {
             const mi = adj[k];
             nextPts[mi] = {
-              x: Math.max(0.005, Math.min(0.995, nextPts[mi].x + dx * 0.5)),
-              y: Math.max(0.005, Math.min(0.995, nextPts[mi].y + dy * 0.5))
+              x: Math.max(DESKEW_COORD_MIN, Math.min(DESKEW_COORD_MAX, nextPts[mi].x + dx * 0.5)),
+              y: Math.max(DESKEW_COORD_MIN, Math.min(DESKEW_COORD_MAX, nextPts[mi].y + dy * 0.5))
             };
           }
           page.deskewPoints8 = nextPts;

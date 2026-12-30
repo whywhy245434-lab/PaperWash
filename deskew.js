@@ -432,7 +432,7 @@
           const sx = numX / den;
           const sy = numY / den;
 
-          if (sx < -0.5 || sx > maxX + 0.5 || sy < -0.5 || sy > maxY + 0.5) {
+          if (sx < -1e-4 || sx > maxX + 1e-4 || sy < -1e-4 || sy > maxY + 1e-4) {
             dstData[outIdx] = 255;
             dstData[outIdx + 1] = 255;
             dstData[outIdx + 2] = 255;
@@ -589,7 +589,7 @@
         const sx = omv * topX[ox] + v * botX[ox] + omu * dlx + u * drx;
         const sy = omv * topY[ox] + v * botY[ox] + omu * dly + u * dry;
 
-        if (sx < -0.5 || sx > maxX + 0.5 || sy < -0.5 || sy > maxY + 0.5) {
+        if (sx < -1e-4 || sx > maxX + 1e-4 || sy < -1e-4 || sy > maxY + 1e-4) {
           dstData[outIdx] = 255;
           dstData[outIdx + 1] = 255;
           dstData[outIdx + 2] = 255;
@@ -778,136 +778,346 @@
   }
 
   /**
-   * Improved auto-corner detector:
-   * 1. Downsamples to <= 240px and computes luminance.
-   * 2. Uses Otsu optimal threshold blended with border/center adaptive contrast to separate
-   *    bright paper from darker desks (falling back cleanly if paper fills the frame).
-   * 3. Finds the largest bright connected component (eliminating stray desk reflections).
-   * 4. Computes the convex hull of that component's boundary and extracts the 4 optimal corners [TL, TR, BR, BL].
+   * Compute exact median of a 0..255 uint8 histogram.
+   */
+  function medianFromHist256(hist, count) {
+    if (count <= 0) return 0;
+    const half = count >> 1;
+    let acc = 0;
+    for (let i = 0; i < 256; i++) {
+      acc += hist[i];
+      if (acc > half) return i;
+    }
+    return 255;
+  }
+
+  /**
+   * Twice the area of triangle (a, b, c).
+   */
+  function triArea2(a, b, c) {
+    return Math.abs((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x));
+  }
+
+  /**
+   * Find the exact 4 convex-hull vertices forming the maximum-area quadrilateral
+   * in O(m^2) using monotone two-pointer rotating maximization.
+   */
+  function maxAreaQuadFromHull(hull) {
+    const m = hull.length;
+    if (m < 4) return null;
+    if (m === 4) return hull.slice();
+
+    let bestArea = -1;
+    let bestQuad = null;
+
+    for (let i = 0; i < m - 3; i++) {
+      let j = i + 1;
+      let l = i + 3;
+      for (let k = i + 2; k < m - 1; k++) {
+        if (j <= i) j = i + 1;
+        while (j + 1 < k && triArea2(hull[i], hull[j + 1], hull[k]) >= triArea2(hull[i], hull[j], hull[k])) {
+          j++;
+        }
+        if (l <= k) l = k + 1;
+        while (l + 1 < m && triArea2(hull[k], hull[l + 1], hull[i]) >= triArea2(hull[k], hull[l], hull[i])) {
+          l++;
+        }
+        const area = triArea2(hull[i], hull[j], hull[k]) + triArea2(hull[k], hull[l], hull[i]);
+        if (area > bestArea) {
+          bestArea = area;
+          bestQuad = [hull[i], hull[j], hull[k], hull[l]];
+        }
+      }
+    }
+    return bestQuad;
+  }
+
+  /**
+   * Order 4 vertices clockwise in screen coordinates (y-down) starting from Top-Left [TL, TR, BR, BL].
+   */
+  function orderQuadClockwiseTL(pts, dw, dh) {
+    let cx = 0;
+    let cy = 0;
+    for (let i = 0; i < 4; i++) {
+      cx += pts[i].x;
+      cy += pts[i].y;
+    }
+    cx *= 0.25;
+    cy *= 0.25;
+
+    // Sort by polar angle ascending (in y-down screen coords, atan2 increases clockwise)
+    const sorted = pts.slice().sort(function (a, b) {
+      return Math.atan2(a.y - cy, a.x - cx) - Math.atan2(b.y - cy, b.x - cx);
+    });
+
+    // Verify clockwise orientation (signed shoelace area > 0 in y-down coords)
+    let area2 = 0;
+    for (let i = 0; i < 4; i++) {
+      const a = sorted[i];
+      const b = sorted[(i + 1) % 4];
+      area2 += a.x * b.y - b.x * a.y;
+    }
+    if (area2 < 0) {
+      sorted.reverse();
+    }
+
+    // Rotate cyclic array so index 0 is the Top-Left corner (smallest normalized x + y)
+    const invW = 1 / Math.max(1, dw - 1);
+    const invH = 1 / Math.max(1, dh - 1);
+    let tlIdx = 0;
+    let minSum = Infinity;
+    for (let i = 0; i < 4; i++) {
+      const s = sorted[i].x * invW + sorted[i].y * invH;
+      if (s < minSum) {
+        minSum = s;
+        tlIdx = i;
+      }
+    }
+
+    return [
+      sorted[tlIdx],
+      sorted[(tlIdx + 1) % 4],
+      sorted[(tlIdx + 2) % 4],
+      sorted[(tlIdx + 3) % 4]
+    ];
+  }
+
+  /**
+   * Snap an edge midpoint along its outward perpendicular normal to the segmented paper mask boundary,
+   * auto-fitting curved/arched paper edges (using median of 3 parallel rays for smoothness).
+   */
+  function snapEdgeMidpointToMask(p0, p1, compMask, dw, dh) {
+    const ex = p1.x - p0.x;
+    const ey = p1.y - p0.y;
+    const len = Math.hypot(ex, ey);
+    if (len < 6) {
+      return { x: (p0.x + p1.x) * 0.5, y: (p0.y + p1.y) * 0.5 };
+    }
+
+    // Outward unit normal for clockwise polygon in y-down screen coords: (ey/len, -ex/len)
+    const nx = ey / len;
+    const ny = -ex / len;
+    const maxSearch = Math.min(len * 0.24, Math.max(dw, dh) * 0.16);
+    const fracs = [0.45, 0.50, 0.55];
+    const offsets = [];
+
+    for (let fi = 0; fi < fracs.length; fi++) {
+      const f = fracs[fi];
+      const bx = p0.x + ex * f;
+      const by = p0.y + ey * f;
+      let foundT = 0;
+      let hits = 0;
+
+      // Walk inward from outside (+maxSearch) toward inside (-maxSearch) to locate outer paper edge
+      for (let t = Math.round(maxSearch); t >= -Math.round(maxSearch); t--) {
+        const sx = Math.round(bx + nx * t);
+        const sy = Math.round(by + ny * t);
+        if (sx < 0 || sx >= dw || sy < 0 || sy >= dh) {
+          hits = 0;
+          continue;
+        }
+        if (compMask[sy * dw + sx]) {
+          hits++;
+          if (hits >= 2) {
+            foundT = t + 1;
+            break;
+          }
+        } else {
+          hits = 0;
+        }
+      }
+      offsets.push(foundT);
+    }
+
+    offsets.sort(function (a, b) { return a - b; });
+    const bestT = clamp(offsets[1], -maxSearch, maxSearch);
+    const mx = (p0.x + p1.x) * 0.5 + nx * bestT;
+    const my = (p0.y + p1.y) * 0.5 + ny * bestT;
+    return {
+      x: clamp(mx / (dw - 1), 0.005, 0.995),
+      y: clamp(my / (dh - 1), 0.005, 0.995)
+    };
+  }
+
+  /**
+   * Background-Color-Distance + Chroma + Largest-Component + Max-Area Convex-Hull Quad detector.
+   * Returns { points8: Array<{x,y}>(8), detected: boolean } where points8 = [TL, TR, BR, BL, TM, RM, BM, LM].
    */
   function detectPaperQuadFromBuffer(srcData, srcW, srcH) {
-    const fallback = getDefaultQuad();
-    if (!srcData || srcW < 16 || srcH < 16) return fallback;
+    const fallbackPoints8 = makeDefaultPoints8(getDefaultQuad());
+    if (!srcData || srcW < 16 || srcH < 16) {
+      return { points8: fallbackPoints8, detected: false };
+    }
 
-    const maxDim = 240;
+    // 1. Downsample to ~220px on the long edge, keeping RGB
+    const maxDim = 220;
     const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
     const dw = Math.max(16, Math.round(srcW * scale));
     const dh = Math.max(16, Math.round(srcH * scale));
     const nPix = dw * dh;
 
-    const luma = new Float32Array(nPix);
+    const rArr = new Uint8Array(nPix);
+    const gArr = new Uint8Array(nPix);
+    const bArr = new Uint8Array(nPix);
     const stepX = srcW / dw;
     const stepY = srcH / dh;
 
     for (let y = 0; y < dh; y++) {
       const sy = Math.min(srcH - 1, Math.floor((y + 0.5) * stepY));
+      const row = y * dw;
       for (let x = 0; x < dw; x++) {
         const sx = Math.min(srcW - 1, Math.floor((x + 0.5) * stepX));
         const idx = (sy * srcW + sx) * 4;
-        luma[y * dw + x] = 0.299 * srcData[idx] + 0.587 * srcData[idx + 1] + 0.114 * srcData[idx + 2];
+        const p = row + x;
+        rArr[p] = srcData[idx];
+        gArr[p] = srcData[idx + 1];
+        bArr[p] = srcData[idx + 2];
       }
     }
 
-    // Compare border ring vs center brightness to check if a darker desk surrounds the sheet
-    const borderMarginX = Math.max(2, Math.floor(dw * 0.04));
-    const borderMarginY = Math.max(2, Math.floor(dh * 0.04));
-    let borderSum = 0;
+    // 2. Sample outer 3% border ring to estimate desk/background color via median (bgR, bgG, bgB)
+    const bx = Math.max(2, Math.floor(dw * 0.03));
+    const by = Math.max(2, Math.floor(dh * 0.03));
+    const histR = new Uint32Array(256);
+    const histG = new Uint32Array(256);
+    const histB = new Uint32Array(256);
     let borderCount = 0;
-    let centerSum = 0;
-    let centerCount = 0;
 
+    for (let y = 0; y < dh; y++) {
+      const isBY = y < by || y >= dh - by;
+      const row = y * dw;
+      for (let x = 0; x < dw; x++) {
+        if (isBY || x < bx || x >= dw - bx) {
+          const p = row + x;
+          histR[rArr[p]]++;
+          histG[gArr[p]]++;
+          histB[bArr[p]]++;
+          borderCount++;
+        }
+      }
+    }
+
+    const bgR = medianFromHist256(histR, borderCount);
+    const bgG = medianFromHist256(histG, borderCount);
+    const bgB = medianFromHist256(histB, borderCount);
+    const bgLuma = 0.299 * bgR + 0.587 * bgG + 0.114 * bgB;
+    const bgSat = Math.max(bgR, bgG, bgB) - Math.min(bgR, bgG, bgB);
+
+    // 3. Foreground paper score map: RGB distance from border desk color + brightness/neutrality bonus
+    const scoreMap = new Float32Array(nPix);
+    let maxScore = 0;
+
+    for (let i = 0; i < nPix; i++) {
+      const r = rArr[i];
+      const g = gArr[i];
+      const b = bArr[i];
+      const dr = r - bgR;
+      const dg = g - bgG;
+      const db = b - bgB;
+      const distBg = Math.sqrt(dr * dr + dg * dg + db * db);
+
+      const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+      const sat = Math.max(r, g, b) - Math.min(r, g, b);
+      const lumaGain = luma - bgLuma;
+      const satDrop = bgSat - sat;
+
+      let rawScore = 0;
+      if (lumaGain >= -18 || satDrop >= 16) {
+        const bonus = (lumaGain > 0 ? lumaGain * 0.45 : 0) + (satDrop > 0 ? satDrop * 0.85 : 0);
+        rawScore = (distBg + bonus) * 1.45;
+      }
+
+      const s = rawScore > 255 ? 255 : rawScore;
+      scoreMap[i] = s;
+      if (s > maxScore) maxScore = s;
+    }
+
+    // If there is virtually no separation from the border background, the paper fills the frame
+    if (maxScore < 42) {
+      return { points8: fallbackPoints8, detected: false };
+    }
+
+    const otsuT = computeOtsuThreshold(scoreMap);
+    const threshold = Math.max(36, otsuT);
+
+    // Verify meaningful foreground/background score contrast
+    let fgSum = 0, fgCnt = 0, bgSum = 0, bgCnt = 0;
+    const mask = new Uint8Array(nPix);
+    for (let i = 0; i < nPix; i++) {
+      const v = scoreMap[i];
+      if (v >= threshold) {
+        mask[i] = 1;
+        fgSum += v;
+        fgCnt++;
+      } else {
+        bgSum += v;
+        bgCnt++;
+      }
+    }
+
+    if (fgCnt < nPix * 0.10 || bgCnt < nPix * 0.04) {
+      return { points8: fallbackPoints8, detected: false };
+    }
+    const meanFg = fgSum / fgCnt;
+    const meanBg = bgSum / bgCnt;
+    if (meanFg - meanBg < 32) {
+      return { points8: fallbackPoints8, detected: false };
+    }
+
+    // 4. 1 pass of 3x3 morphological closing (dilate then erode) to seal printed text/ink holes
+    const dilated = new Uint8Array(nPix);
+    for (let y = 0; y < dh; y++) {
+      const y0 = y > 0 ? y - 1 : 0;
+      const y1 = y < dh - 1 ? y + 1 : dh - 1;
+      for (let x = 0; x < dw; x++) {
+        const x0 = x > 0 ? x - 1 : 0;
+        const x1 = x < dw - 1 ? x + 1 : dw - 1;
+        let anyOn = 0;
+        for (let yy = y0; yy <= y1 && !anyOn; yy++) {
+          const rOff = yy * dw;
+          for (let xx = x0; xx <= x1; xx++) {
+            if (mask[rOff + xx]) { anyOn = 1; break; }
+          }
+        }
+        dilated[y * dw + x] = anyOn;
+      }
+    }
+
+    const closed = new Uint8Array(nPix);
+    for (let y = 0; y < dh; y++) {
+      const y0 = y > 0 ? y - 1 : 0;
+      const y1 = y < dh - 1 ? y + 1 : dh - 1;
+      for (let x = 0; x < dw; x++) {
+        const x0 = x > 0 ? x - 1 : 0;
+        const x1 = x < dw - 1 ? x + 1 : dw - 1;
+        let allOn = 1;
+        for (let yy = y0; yy <= y1 && allOn; yy++) {
+          const rOff = yy * dw;
+          for (let xx = x0; xx <= x1; xx++) {
+            if (!dilated[rOff + xx]) { allOn = 0; break; }
+          }
+        }
+        closed[y * dw + x] = allOn;
+      }
+    }
+
+    // 5. Connected-component labeling (BFS): largest component touching the center region
     const cx0 = Math.floor(dw * 0.25);
     const cx1 = Math.ceil(dw * 0.75);
     const cy0 = Math.floor(dh * 0.25);
     const cy1 = Math.ceil(dh * 0.75);
 
-    for (let y = 0; y < dh; y++) {
-      const isBorderY = y < borderMarginY || y >= dh - borderMarginY;
-      const isCenterY = y >= cy0 && y < cy1;
-      for (let x = 0; x < dw; x++) {
-        const v = luma[y * dw + x];
-        const isBorderX = x < borderMarginX || x >= dw - borderMarginX;
-        if (isBorderX || isBorderY) {
-          borderSum += v;
-          borderCount++;
-        } else if (isCenterY && x >= cx0 && x < cx1) {
-          centerSum += v;
-          centerCount++;
-        }
-      }
-    }
-
-    const borderMean = borderSum / Math.max(1, borderCount);
-    const centerMean = centerSum / Math.max(1, centerCount);
-
-    // If the sheet already fills the frame, return clean inset fallback
-    if (centerMean - borderMean < 18) {
-      return fallback;
-    }
-
-    // Guard against full-frame papers with a heavy shadow in one corner:
-    // A sheet lying on a darker desk has at least 3 of the 4 image-frame corners on the darker desk.
-    const patchW = Math.max(3, Math.floor(dw * 0.05));
-    const patchH = Math.max(3, Math.floor(dh * 0.05));
-    function patchMean(x0, y0) {
-      let s = 0, c = 0;
-      for (let y = y0; y < Math.min(dh, y0 + patchH); y++) {
-        for (let x = x0; x < Math.min(dw, x0 + patchW); x++) {
-          s += luma[y * dw + x];
-          c++;
-        }
-      }
-      return s / Math.max(1, c);
-    }
-    const frameCorners = [
-      patchMean(0, 0),
-      patchMean(dw - patchW, 0),
-      patchMean(dw - patchW, dh - patchH),
-      patchMean(0, dh - patchH)
-    ];
-    let darkFrameCorners = 0;
-    for (let i = 0; i < 4; i++) {
-      if (centerMean - frameCorners[i] >= 22) darkFrameCorners++;
-    }
-    if (darkFrameCorners < 3) {
-      return fallback;
-    }
-
-    // Otsu global threshold combined with local border-vs-center contrast
-    const otsuT = computeOtsuThreshold(luma);
-    const contrastT = borderMean + (centerMean - borderMean) * 0.42;
-    const threshold = clamp(otsuT * 0.65 + contrastT * 0.35, 65, 220);
-
-    const mask = new Uint8Array(nPix);
-    for (let i = 0; i < nPix; i++) {
-      mask[i] = luma[i] >= threshold ? 1 : 0;
-    }
-
-    // 3x3 morphological majority filter (removes desk noise & fills tiny dark ink holes)
-    const clean = new Uint8Array(nPix);
-    for (let y = 1; y < dh - 1; y++) {
-      const row = y * dw;
-      for (let x = 1; x < dw - 1; x++) {
-        const i = row + x;
-        const n =
-          mask[i - dw - 1] + mask[i - dw] + mask[i - dw + 1] +
-          mask[i - 1]      + mask[i]      + mask[i + 1] +
-          mask[i + dw - 1] + mask[i + dw] + mask[i + dw + 1];
-        if (n >= 5) clean[i] = 1;
-      }
-    }
-
-    // Connected-component labeling (BFS) to isolate the largest bright paper region
     const visited = new Uint8Array(nPix);
     const queue = new Int32Array(nPix);
     let bestComp = null;
     let bestSize = 0;
 
     for (let start = 0; start < nPix; start++) {
-      if (!clean[start] || visited[start]) continue;
+      if (!closed[start] || visited[start]) continue;
 
       let head = 0;
       let tail = 0;
+      let touchesCenter = false;
       queue[tail++] = start;
       visited[start] = 1;
 
@@ -915,40 +1125,84 @@
         const cur = queue[head++];
         const cx = cur % dw;
         const cy = (cur - cx) / dw;
+        if (!touchesCenter && cx >= cx0 && cx < cx1 && cy >= cy0 && cy < cy1) {
+          touchesCenter = true;
+        }
 
         if (cx > 0) {
           const left = cur - 1;
-          if (clean[left] && !visited[left]) { visited[left] = 1; queue[tail++] = left; }
+          if (closed[left] && !visited[left]) { visited[left] = 1; queue[tail++] = left; }
         }
         if (cx < dw - 1) {
           const right = cur + 1;
-          if (clean[right] && !visited[right]) { visited[right] = 1; queue[tail++] = right; }
+          if (closed[right] && !visited[right]) { visited[right] = 1; queue[tail++] = right; }
         }
         if (cy > 0) {
           const up = cur - dw;
-          if (clean[up] && !visited[up]) { visited[up] = 1; queue[tail++] = up; }
+          if (closed[up] && !visited[up]) { visited[up] = 1; queue[tail++] = up; }
         }
         if (cy < dh - 1) {
           const down = cur + dw;
-          if (clean[down] && !visited[down]) { visited[down] = 1; queue[tail++] = down; }
+          if (closed[down] && !visited[down]) { visited[down] = 1; queue[tail++] = down; }
         }
       }
 
-      if (tail > bestSize) {
+      if (touchesCenter && tail > bestSize) {
         bestSize = tail;
         bestComp = queue.slice(0, tail);
       }
     }
 
     const areaRatio = bestSize / nPix;
-    if (!bestComp || areaRatio < 0.14 || areaRatio > 0.96) {
-      return fallback;
+    if (!bestComp || areaRatio < 0.12 || areaRatio > 0.94) {
+      return { points8: fallbackPoints8, detected: false };
     }
 
-    // Mark largest component and extract its boundary points
+    // Extract boundary pixels of the largest center-touching paper component
     const compMask = new Uint8Array(nPix);
     for (let k = 0; k < bestComp.length; k++) {
       compMask[bestComp[k]] = 1;
+    }
+
+    // Guard against full-frame papers with a heavy diagonal shadow (where un-shadowed half looks
+    // brighter than the shadowed border): a framed sheet on a desk leaves >= 3 image-frame corners
+    // on the desk AND covers < 40% of the outer 1px image perimeter.
+    const cPatchW = Math.max(3, Math.floor(dw * 0.04));
+    const cPatchH = Math.max(3, Math.floor(dh * 0.04));
+    function cornerFgRatio(x0, y0) {
+      let fg = 0, tot = 0;
+      for (let y = y0; y < Math.min(dh, y0 + cPatchH); y++) {
+        for (let x = x0; x < Math.min(dw, x0 + cPatchW); x++) {
+          fg += compMask[y * dw + x];
+          tot++;
+        }
+      }
+      return fg / Math.max(1, tot);
+    }
+    const cornerRatios = [
+      cornerFgRatio(0, 0),
+      cornerFgRatio(dw - cPatchW, 0),
+      cornerFgRatio(dw - cPatchW, dh - cPatchH),
+      cornerFgRatio(0, dh - cPatchH)
+    ];
+    let bgCorners = 0;
+    for (let i = 0; i < 4; i++) {
+      if (cornerRatios[i] < 0.35) bgCorners++;
+    }
+    if (bgCorners < 3) {
+      return { points8: fallbackPoints8, detected: false };
+    }
+
+    let perimFg = 0;
+    const perimTotal = 2 * dw + 2 * dh - 4;
+    for (let x = 0; x < dw; x++) {
+      perimFg += compMask[x] + compMask[(dh - 1) * dw + x];
+    }
+    for (let y = 1; y < dh - 1; y++) {
+      perimFg += compMask[y * dw] + compMask[y * dw + (dw - 1)];
+    }
+    if (perimFg / Math.max(1, perimTotal) > 0.40) {
+      return { points8: fallbackPoints8, detected: false };
     }
 
     const boundaryPts = [];
@@ -965,50 +1219,48 @@
     }
 
     if (boundaryPts.length < 8) {
-      return fallback;
+      return { points8: fallbackPoints8, detected: false };
     }
 
-    // Compute convex hull of the paper boundary and pick the 4 extremal corners
+    // 6. Convex hull (Andrew's monotone chain) + exact maximum-area inscribed quadrilateral
     const hull = convexHull(boundaryPts);
-    if (hull.length < 4) {
-      return fallback;
+    const rawQuadPx = maxAreaQuadFromHull(hull);
+    if (!rawQuadPx) {
+      return { points8: fallbackPoints8, detected: false };
     }
 
-    let minSum = Infinity, tl = null;
-    let maxDiff = -Infinity, tr = null;
-    let maxSum = -Infinity, br = null;
-    let minDiff = Infinity, bl = null;
+    const orderedPx = orderQuadClockwiseTL(rawQuadPx, dw, dh);
+    const invW = 1 / (dw - 1);
+    const invH = 1 / (dh - 1);
 
-    for (let i = 0; i < hull.length; i++) {
-      const p = hull[i];
-      const sum = p.x + p.y;
-      const diff = p.x - p.y;
-      if (sum < minSum) { minSum = sum; tl = p; }
-      if (diff > maxDiff) { maxDiff = diff; tr = p; }
-      if (sum > maxSum) { maxSum = sum; br = p; }
-      if (diff < minDiff) { minDiff = diff; bl = p; }
+    const quadNorm = orderedPx.map(function (p) {
+      return {
+        x: clamp(p.x * invW, 0.005, 0.995),
+        y: clamp(p.y * invH, 0.005, 0.995)
+      };
+    });
+
+    if (!isValidQuad(quadNorm, 0.10)) {
+      return { points8: fallbackPoints8, detected: false };
     }
 
-    if (!tl || !tr || !br || !bl) {
-      return fallback;
-    }
+    // 7. Snap the 4 edge midpoint handles (TM, RM, BM, LM) along perpendicular normals to mask boundary
+    const tm = snapEdgeMidpointToMask(orderedPx[0], orderedPx[1], compMask, dw, dh);
+    const rm = snapEdgeMidpointToMask(orderedPx[1], orderedPx[2], compMask, dw, dh);
+    const bm = snapEdgeMidpointToMask(orderedPx[2], orderedPx[3], compMask, dw, dh);
+    const lm = snapEdgeMidpointToMask(orderedPx[3], orderedPx[0], compMask, dw, dh);
 
-    const quad = [
-      { x: clamp(tl.x / (dw - 1), 0.01, 0.99), y: clamp(tl.y / (dh - 1), 0.01, 0.99) },
-      { x: clamp(tr.x / (dw - 1), 0.01, 0.99), y: clamp(tr.y / (dh - 1), 0.01, 0.99) },
-      { x: clamp(br.x / (dw - 1), 0.01, 0.99), y: clamp(br.y / (dh - 1), 0.01, 0.99) },
-      { x: clamp(bl.x / (dw - 1), 0.01, 0.99), y: clamp(bl.y / (dh - 1), 0.01, 0.99) }
+    const points8 = [
+      quadNorm[0], quadNorm[1], quadNorm[2], quadNorm[3],
+      tm, rm, bm, lm
     ];
 
-    if (!isValidQuad(quad, 0.14)) {
-      return fallback;
-    }
-
-    return quad;
+    return { points8: points8, detected: true };
   }
 
   /**
-   * Browser Canvas wrapper for auto-detecting the 4 paper corners.
+   * Browser Canvas wrapper for auto-detecting the 8-point paper boundary.
+   * Returns { points8, detected }.
    */
   function detectPaperQuad(sourceCanvas) {
     const sw = sourceCanvas.width;

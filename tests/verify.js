@@ -264,16 +264,148 @@ function testDeskew() {
   assert.strictEqual(warped.data[midIdx + 3], 255, 'Expected opaque alpha 255');
 
   // 3. Verify detectPaperQuadFromBuffer finds valid quad on dark desk AND safe fallback on full-frame bright sheet
-  const detected = Deskew.detectPaperQuadFromBuffer(src, sw, sh);
-  assert(Deskew.isValidQuad(detected, 0.15), 'Detected paper quad on dark desk must be valid');
+  const detRes = Deskew.detectPaperQuadFromBuffer(src, sw, sh);
+  assert.strictEqual(detRes.detected, true, 'Expected detected=true for bright sheet on dark desk');
+  assert.strictEqual(detRes.points8.length, 8, 'Expected 8-point result from detectPaperQuadFromBuffer');
+  assert(Deskew.isValidQuad(detRes.points8.slice(0, 4), 0.15), 'Detected paper quad on dark desk must be valid');
 
   const fullWhite = new Uint8ClampedArray(100 * 100 * 4);
   fullWhite.fill(245);
-  const fallbackQuad = Deskew.detectPaperQuadFromBuffer(fullWhite, 100, 100);
-  assert(Deskew.isValidQuad(fallbackQuad, 0.5), 'Fallback quad on full-frame sheet must be valid');
-  assert(Math.abs(fallbackQuad[0].x - 0.04) < 1e-6, 'Full-frame bright sheet should use safe 0.04 inset fallback');
+  const fallbackRes = Deskew.detectPaperQuadFromBuffer(fullWhite, 100, 100);
+  assert.strictEqual(fallbackRes.detected, false, 'Expected detected=false for full-frame bright sheet');
+  assert(Deskew.isValidQuad(fallbackRes.points8.slice(0, 4), 0.5), 'Fallback quad on full-frame sheet must be valid');
+  assert(Math.abs(fallbackRes.points8[0].x - 0.04) < 1e-6, 'Full-frame bright sheet should use safe 0.04 inset fallback');
 
   console.log(`[PASS] deskew.js: 3x3 homography (<1e-4 error), bilinear warp (${warped.width}x${warped.height}), auto quad detection + safe fallback.`);
+}
+
+function testRotatedShadowedPaperAndOutOfBoundsWarp() {
+  // 1. Construct a rotated trapezoid paper sheet (with dark shadow & printed text) on a warm brown wooden desk
+  const sw = 320;
+  const sh = 400;
+  const src = new Uint8ClampedArray(sw * sh * 4);
+
+  // Fill warm brown wooden desk with realistic wood-grain bands
+  for (let y = 0; y < sh; y++) {
+    for (let x = 0; x < sw; x++) {
+      const grain = Math.sin(y * 0.18 + Math.sin(x * 0.03) * 2.5) * 8;
+      const idx = (y * sw + x) * 4;
+      src[idx] = Math.round(138 + grain);
+      src[idx + 1] = Math.round(92 + grain * 0.7);
+      src[idx + 2] = Math.round(54 + grain * 0.45);
+      src[idx + 3] = 255;
+    }
+  }
+
+  // Rotated trapezoid paper corners (normalized)
+  const trueCorners = [
+    { x: 0.22, y: 0.14 }, // TL
+    { x: 0.86, y: 0.24 }, // TR
+    { x: 0.76, y: 0.88 }, // BR
+    { x: 0.12, y: 0.76 }  // BL
+  ];
+
+  // Point-in-convex-polygon test (clockwise in y-down screen coords)
+  function insideQuad(nx, ny, quad) {
+    for (let i = 0; i < 4; i++) {
+      const a = quad[i];
+      const b = quad[(i + 1) % 4];
+      const cross = (b.x - a.x) * (ny - a.y) - (b.y - a.y) * (nx - a.x);
+      if (cross < 0) return false;
+    }
+    return true;
+  }
+
+  for (let y = 0; y < sh; y++) {
+    const ny = y / (sh - 1);
+    for (let x = 0; x < sw; x++) {
+      const nx = x / (sw - 1);
+      if (!insideQuad(nx, ny, trueCorners)) continue;
+
+      // Cast a strong diagonal dark shadow across the bottom-right half of the paper
+      const shadowDiag = (nx + ny - 0.85) * 1.4;
+      const shadowFactor = Math.max(0, Math.min(1, shadowDiag));
+      let r = Math.round(240 - shadowFactor * 128); // drops to ~112 in deep shadow!
+      let g = Math.round(238 - shadowFactor * 128);
+      let b = Math.round(233 - shadowFactor * 126);
+
+      // Add dark printed text stripes inside the sheet to test morphological closing
+      if (y % 22 >= 10 && y % 22 <= 12 && nx > 0.28 && nx < 0.72) {
+        r = 35; g = 35; b = 38;
+      }
+
+      const idx = (y * sw + x) * 4;
+      src[idx] = r;
+      src[idx + 1] = g;
+      src[idx + 2] = b;
+      src[idx + 3] = 255;
+    }
+  }
+
+  const result = Deskew.detectPaperQuadFromBuffer(src, sw, sh);
+  assert.strictEqual(result.detected, true, 'Expected detectPaperQuadFromBuffer to detect rotated shadowed paper on wooden desk');
+  assert.strictEqual(result.points8.length, 8, 'Expected 8-point output');
+
+  let maxErr = 0;
+  for (let i = 0; i < 4; i++) {
+    const det = result.points8[i];
+    const exp = trueCorners[i];
+    const err = Math.hypot(det.x - exp.x, det.y - exp.y);
+    if (err > maxErr) maxErr = err;
+    assert(
+      err <= 0.06,
+      `Rotated corner ${i} error ${err.toFixed(4)} exceeds 0.06 (got ${det.x.toFixed(3)},${det.y.toFixed(3)}, expected ${exp.x},${exp.y})`
+    );
+  }
+
+  // 2. Verify warpCurvedSurfaceBuffer & warpPerspectiveBuffer with out-of-bounds [-0.12, 1.12] corners
+  //    produce clean pure white margins (255, 255, 255, 255), NOT stretched edge streaks!
+  const bW = 120;
+  const bH = 120;
+  const coloredImg = new Uint8ClampedArray(bW * bH * 4);
+  for (let i = 0; i < bW * bH; i++) {
+    coloredImg[i * 4] = 40;
+    coloredImg[i * 4 + 1] = 85;
+    coloredImg[i * 4 + 2] = 160;
+    coloredImg[i * 4 + 3] = 255;
+  }
+
+  const oobQuad4 = [
+    { x: -0.12, y: -0.12 },
+    { x: 1.12, y: -0.12 },
+    { x: 1.12, y: 1.12 },
+    { x: -0.12, y: 1.12 }
+  ];
+  const oobPoints8 = Deskew.makeDefaultPoints8(oobQuad4);
+
+  const curvedOut = Deskew.warpCurvedSurfaceBuffer(coloredImg, bW, bH, oobPoints8, 160, 160);
+  const perspOut = Deskew.warpPerspectiveBuffer(coloredImg, bW, bH, oobQuad4, 160, 160);
+
+  const marginCoords = [
+    [2, 2], [157, 2], [157, 157], [2, 157], [80, 2], [80, 157], [2, 80], [157, 80]
+  ];
+  for (let i = 0; i < marginCoords.length; i++) {
+    const mx = marginCoords[i][0];
+    const my = marginCoords[i][1];
+    const idx = (my * 160 + mx) * 4;
+    assert(
+      curvedOut.data[idx] === 255 && curvedOut.data[idx + 1] === 255 && curvedOut.data[idx + 2] === 255 && curvedOut.data[idx + 3] === 255,
+      `Expected pure white margin at (${mx},${my}) in warpCurvedSurfaceBuffer, got [${curvedOut.data[idx]},${curvedOut.data[idx + 1]},${curvedOut.data[idx + 2]},${curvedOut.data[idx + 3]}]`
+    );
+    assert(
+      perspOut.data[idx] === 255 && perspOut.data[idx + 1] === 255 && perspOut.data[idx + 2] === 255 && perspOut.data[idx + 3] === 255,
+      `Expected pure white margin at (${mx},${my}) in warpPerspectiveBuffer, got [${perspOut.data[idx]},${perspOut.data[idx + 1]},${perspOut.data[idx + 2]},${perspOut.data[idx + 3]}]`
+    );
+  }
+
+  // Interior center pixel must still preserve the original source image color (40, 85, 160)
+  const centerIdx = (80 * 160 + 80) * 4;
+  assert(
+    Math.abs(curvedOut.data[centerIdx] - 40) <= 2 && Math.abs(curvedOut.data[centerIdx + 2] - 160) <= 2,
+    `Expected interior color preserved in warpCurvedSurfaceBuffer, got [${curvedOut.data[centerIdx]},${curvedOut.data[centerIdx + 1]},${curvedOut.data[centerIdx + 2]}]`
+  );
+
+  console.log(`[PASS] deskew.js v1.2.1: rotated+shadowed wood-desk auto-detect (max corner err ${(maxErr * 100).toFixed(2)}% <= 6%), out-of-bounds [-0.12, 1.12] warp yields spotless white margins.`);
 }
 
 function testCoonsPatchCurvedDewarp() {
@@ -374,6 +506,7 @@ function testCoonsPatchCurvedDewarp() {
 testProcessor();
 testUnsharpMask();
 testDeskew();
+testRotatedShadowedPaperAndOutOfBoundsWarp();
 testCoonsPatchCurvedDewarp();
 testPdfExporter();
 console.log('ALL UNIT TESTS PASSED.');

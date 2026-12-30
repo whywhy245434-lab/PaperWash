@@ -354,10 +354,23 @@ html, body {
 .canvas-wrap.deskew-mode {
   cursor: default;
   overflow: visible;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 64px 72px;
+  max-height: none;
+  background: #1E293B;
+  background-image: radial-gradient(rgba(148, 163, 184, 0.22) 1px, transparent 1px);
+  background-size: 16px 16px;
+  border: 1px solid #334155;
+  border-radius: 10px;
 }
 
 .canvas-wrap.deskew-mode .paper-canvas {
-  border-radius: 6px;
+  max-height: 52vh;
+  max-width: 100%;
+  border-radius: 2px;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.18);
 }
 
 .paper-canvas {
@@ -1010,5 +1023,13 @@ input[type="range"]::-moz-range-thumb {
   .stage-label {
     font-size: 11px;
     padding: 3px 8px;
+  }
+
+  .canvas-wrap.deskew-mode {
+    padding: 34px 36px;
+  }
+
+  .canvas-wrap.deskew-mode .paper-canvas {
+    max-height: 46vh;
   }
 }
