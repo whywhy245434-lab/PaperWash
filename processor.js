@@ -11,6 +11,7 @@
     shadowRemoval: true,
     whitening: 62,
     contrast: 55,
+    sharpen: 45,
     removeRed: true,
     redStrength: 68,
     removeBlue: true,
@@ -390,11 +391,111 @@
         }
         washed[idx + 3] = whitened[idx + 3];
       }
+
+      if (opts.sharpen > 0) {
+        const sharpenedWashed = unsharpMask(washed, width, height, opts.sharpen);
+        washed.set(sharpenedWashed);
+        const sharpenedWhitened = unsharpMask(whitened, width, height, opts.sharpen);
+        whitened.set(sharpenedWhitened);
+      }
+
       return { whitened, washed, mask: refinedMask, width, height };
     }
 
+    if (opts.sharpen > 0) {
+      const sharpenedWhitened = unsharpMask(whitened, width, height, opts.sharpen);
+      whitened.set(sharpenedWhitened);
+    }
     washed.set(whitened);
     return { whitened, washed, mask: inkMask, width, height };
+  }
+
+  /**
+   * Unsharp Mask (USM) text clarity enhancement.
+   * Uses a 3x3 Gaussian-weighted kernel [1,2,1; 2,4,2; 1,2,1]/16 with a small noise threshold
+   * so pure white paper (255) stays spotless while blurry text strokes become crisp.
+   *
+   * Supports either:
+   * - unsharpMask(imageData, amount)
+   * - unsharpMask(rgbaBuffer, width, height, amount)
+   */
+  function unsharpMask(input, widthOrAmount, height, amountArg) {
+    let src;
+    let w;
+    let h;
+    let amount;
+    let returnImageData = false;
+
+    if (input && input.data && typeof input.width === 'number' && typeof input.height === 'number') {
+      src = input.data;
+      w = input.width;
+      h = input.height;
+      amount = Number(widthOrAmount) || 0;
+      returnImageData = true;
+    } else {
+      src = input;
+      w = widthOrAmount;
+      h = height;
+      amount = Number(amountArg) || 0;
+    }
+
+    const out = new Uint8ClampedArray(src);
+    if (amount <= 0 || w < 3 || h < 3) {
+      return returnImageData ? { data: out, width: w, height: h } : out;
+    }
+
+    const strength = (clamp(amount, 0, 100) / 100) * 1.65;
+    const threshold = 4;
+    const stride = w * 4;
+
+    for (let y = 1; y < h - 1; y++) {
+      const rowPrev = (y - 1) * stride;
+      const rowCurr = y * stride;
+      const rowNext = (y + 1) * stride;
+
+      for (let x = 1; x < w - 1; x++) {
+        const xOff = x * 4;
+        const cIdx = rowCurr + xOff;
+
+        // Fast skip for spotless pure-white paper center
+        const cr = src[cIdx];
+        const cg = src[cIdx + 1];
+        const cb = src[cIdx + 2];
+        if (
+          cr === 255 && cg === 255 && cb === 255 &&
+          src[cIdx - 4] === 255 && src[cIdx + 4] === 255 &&
+          src[rowPrev + xOff] === 255 && src[rowNext + xOff] === 255
+        ) {
+          continue;
+        }
+
+        const pPrevL = rowPrev + xOff - 4;
+        const pPrevC = rowPrev + xOff;
+        const pPrevR = rowPrev + xOff + 4;
+        const pCurrL = cIdx - 4;
+        const pCurrR = cIdx + 4;
+        const pNextL = rowNext + xOff - 4;
+        const pNextC = rowNext + xOff;
+        const pNextR = rowNext + xOff + 4;
+
+        for (let ch = 0; ch < 3; ch++) {
+          const orig = src[cIdx + ch];
+          const blur = (
+            src[pPrevL + ch] + 2 * src[pPrevC + ch] + src[pPrevR + ch] +
+            2 * src[pCurrL + ch] + 4 * orig + 2 * src[pCurrR + ch] +
+            src[pNextL + ch] + 2 * src[pNextC + ch] + src[pNextR + ch]
+          ) * 0.0625;
+
+          const diff = orig - blur;
+          if (Math.abs(diff) > threshold) {
+            const val = orig + strength * diff;
+            out[cIdx + ch] = val < 0 ? 0 : val > 255 ? 255 : (val + 0.5) | 0;
+          }
+        }
+      }
+    }
+
+    return returnImageData ? { data: out, width: w, height: h } : out;
   }
 
   /**
@@ -456,6 +557,7 @@
     DEFAULT_OPTIONS,
     estimateBackground,
     processExamBuffer,
+    unsharpMask,
     compositeWithRestoreStrokes
   };
 });

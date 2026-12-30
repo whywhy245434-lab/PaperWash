@@ -2,6 +2,7 @@
 
 const assert = require('assert');
 const Processor = require('../processor.js');
+const Deskew = require('../deskew.js');
 const PDFExporter = require('../pdf_export.js');
 
 function testProcessor() {
@@ -144,6 +145,139 @@ function testPdfExporter() {
   console.log(`[PASS] pdf_export.js: valid multi-page A4 %PDF-1.4 (${pdfBytes.length} bytes, ${count - 1} objects, exact xref offsets).`);
 }
 
+function testUnsharpMask() {
+  const width = 40;
+  const height = 40;
+  const buf = new Uint8ClampedArray(width * height * 4);
+  // Spotless pure white paper background
+  buf.fill(255);
+
+  // Paint a soft/blurred dark text stroke along x = 18..22, y = 10..30
+  for (let y = 10; y < 30; y++) {
+    for (let x = 16; x <= 24; x++) {
+      const dist = Math.abs(x - 20);
+      // Soft Gaussian-like blurred dark stroke profile
+      const v = Math.min(255, Math.round(65 + dist * 46));
+      const idx = (y * width + x) * 4;
+      buf[idx] = v;
+      buf[idx + 1] = v;
+      buf[idx + 2] = v;
+      buf[idx + 3] = 255;
+    }
+  }
+
+  const origCenter = buf[(20 * width + 20) * 4];
+  const origBg = buf[(4 * width + 4) * 4];
+
+  const sharpened = Processor.unsharpMask(buf, width, height, 65);
+  const sharpCenter = sharpened[(20 * width + 20) * 4];
+  const sharpBg = sharpened[(4 * width + 4) * 4];
+
+  assert(
+    sharpCenter < origCenter - 10,
+    `Expected unsharpMask to darken/sharpen blurred dark text stroke (orig=${origCenter}, sharp=${sharpCenter})`
+  );
+  assert.strictEqual(
+    sharpBg,
+    255,
+    `Expected pure white paper background to stay spotless 255 (orig=${origBg}, sharp=${sharpBg})`
+  );
+
+  // Also test ImageData-style call signature
+  const imgDataOut = Processor.unsharpMask({ data: buf, width, height }, 65);
+  assert.strictEqual(imgDataOut.width, width);
+  assert.strictEqual(imgDataOut.data[(20 * width + 20) * 4], sharpCenter);
+
+  console.log(`[PASS] processor.js unsharpMask: blurred stroke sharpened (${origCenter} -> ${sharpCenter}), white background preserved (255).`);
+}
+
+function testDeskew() {
+  // 1. Verify 3x3 homography maps all 4 corners accurately (error < 1e-4)
+  const srcQuad = [
+    { x: 120, y: 80 },
+    { x: 860, y: 110 },
+    { x: 940, y: 1280 },
+    { x: 50, y: 1220 }
+  ];
+  const dstQuad = [
+    { x: 0, y: 0 },
+    { x: 800, y: 0 },
+    { x: 800, y: 1120 },
+    { x: 0, y: 1120 }
+  ];
+
+  const H = Deskew.computeHomography(srcQuad, dstQuad);
+  assert(H && H.length === 9, 'computeHomography must return 9-element matrix');
+  for (let i = 0; i < 4; i++) {
+    const mapped = Deskew.applyHomography(H, srcQuad[i].x, srcQuad[i].y);
+    const err = Math.hypot(mapped.x - dstQuad[i].x, mapped.y - dstQuad[i].y);
+    assert(
+      err < 1e-4,
+      `Corner ${i} homography error too large: ${err} (got ${mapped.x},${mapped.y}, expected ${dstQuad[i].x},${dstQuad[i].y})`
+    );
+  }
+
+  // 2. Verify warpPerspectiveBuffer on a synthetic skewed paper on a dark desk
+  const sw = 200;
+  const sh = 240;
+  const src = new Uint8ClampedArray(sw * sh * 4);
+  // Dark wooden desk background (50, 40, 35)
+  for (let i = 0; i < sw * sh; i++) {
+    src[i * 4] = 50;
+    src[i * 4 + 1] = 40;
+    src[i * 4 + 2] = 35;
+    src[i * 4 + 3] = 255;
+  }
+
+  // Draw a bright white sheet inside normalized trapezoid [0.15,0.12], [0.85,0.15], [0.90,0.88], [0.10,0.85]
+  const paperQuad = [
+    { x: 0.15, y: 0.12 },
+    { x: 0.85, y: 0.15 },
+    { x: 0.90, y: 0.88 },
+    { x: 0.10, y: 0.85 }
+  ];
+  for (let y = 0; y < sh; y++) {
+    const ny = y / (sh - 1);
+    if (ny < 0.12 || ny > 0.88) continue;
+    const t = (ny - 0.12) / (0.88 - 0.12);
+    const leftX = (0.15 + (0.10 - 0.15) * t) * (sw - 1);
+    const rightX = (0.85 + (0.90 - 0.85) * t) * (sw - 1);
+    for (let x = Math.ceil(leftX); x <= Math.floor(rightX); x++) {
+      const idx = (y * sw + x) * 4;
+      src[idx] = 245;
+      src[idx + 1] = 245;
+      src[idx + 2] = 242;
+      src[idx + 3] = 255;
+    }
+  }
+
+  const warped = Deskew.warpPerspectiveBuffer(src, sw, sh, paperQuad);
+  assert(warped.width >= 100 && warped.height >= 140, `Unexpected warped dimensions: ${warped.width}x${warped.height}`);
+  assert.strictEqual(warped.data.length, warped.width * warped.height * 4);
+
+  // Verify no NaN/corrupt alpha and center pixel is bright white paper
+  const midIdx = (Math.floor(warped.height / 2) * warped.width + Math.floor(warped.width / 2)) * 4;
+  assert(
+    warped.data[midIdx] >= 240 && warped.data[midIdx + 1] >= 240 && warped.data[midIdx + 2] >= 238,
+    `Expected warped center pixel to be bright paper, got [${warped.data[midIdx]},${warped.data[midIdx + 1]},${warped.data[midIdx + 2]}]`
+  );
+  assert.strictEqual(warped.data[midIdx + 3], 255, 'Expected opaque alpha 255');
+
+  // 3. Verify detectPaperQuadFromBuffer finds valid quad on dark desk AND safe fallback on full-frame bright sheet
+  const detected = Deskew.detectPaperQuadFromBuffer(src, sw, sh);
+  assert(Deskew.isValidQuad(detected, 0.15), 'Detected paper quad on dark desk must be valid');
+
+  const fullWhite = new Uint8ClampedArray(100 * 100 * 4);
+  fullWhite.fill(245);
+  const fallbackQuad = Deskew.detectPaperQuadFromBuffer(fullWhite, 100, 100);
+  assert(Deskew.isValidQuad(fallbackQuad, 0.5), 'Fallback quad on full-frame sheet must be valid');
+  assert(Math.abs(fallbackQuad[0].x - 0.04) < 1e-6, 'Full-frame bright sheet should use safe 0.04 inset fallback');
+
+  console.log(`[PASS] deskew.js: 3x3 homography (<1e-4 error), bilinear warp (${warped.width}x${warped.height}), auto quad detection + safe fallback.`);
+}
+
 testProcessor();
+testUnsharpMask();
+testDeskew();
 testPdfExporter();
 console.log('ALL UNIT TESTS PASSED.');

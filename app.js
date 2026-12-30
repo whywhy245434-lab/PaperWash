@@ -2,6 +2,7 @@
   'use strict';
 
   const Processor = window.PaperWashProcessor;
+  const Deskew = window.PaperWashDeskew;
   const PDFExporter = window.PaperWashPDF;
   const SampleGen = window.PaperWashSample;
 
@@ -10,6 +11,7 @@
       shadowRemoval: true,
       whitening: 62,
       contrast: 55,
+      sharpen: 45,
       removeRed: true,
       redStrength: 68,
       removeBlue: true,
@@ -19,6 +21,7 @@
       shadowRemoval: true,
       whitening: 60,
       contrast: 52,
+      sharpen: 45,
       removeRed: true,
       redStrength: 72,
       removeBlue: false,
@@ -28,6 +31,7 @@
       shadowRemoval: true,
       whitening: 65,
       contrast: 58,
+      sharpen: 50,
       removeRed: false,
       redStrength: 68,
       removeBlue: false,
@@ -37,6 +41,7 @@
       shadowRemoval: true,
       whitening: 78,
       contrast: 68,
+      sharpen: 55,
       removeRed: true,
       redStrength: 76,
       removeBlue: true,
@@ -46,14 +51,15 @@
 
   // Application State
   const state = {
-    pages: [],          // { id, name, sourceCanvas, previewCanvas, width, height, restoreStrokes, thumbUrl }
+    pages: [],          // { id, name, origSourceCanvas, origPreviewCanvas, sourceCanvas, previewCanvas, width, height, restoreStrokes, thumbUrl, deskewQuad, deskewRot90, deskewFineAngle, isDeskewed }
     activeIndex: 0,
-    mode: 'compare',    // 'compare' | 'brush'
+    mode: 'compare',    // 'compare' | 'brush' | 'deskew'
     splitPos: 50,       // 0..100
     brushRadiusPx: 28,  // display px (12..60)
     options: Object.assign({}, PRESETS.all),
     isDraggingSplit: false,
     isPainting: false,
+    activeDeskewCorner: -1,
     currentStroke: null,
     // Offscreen processed preview buffers for active page
     previewWhitenedCanvas: document.createElement('canvas'),
@@ -72,12 +78,29 @@
 
     tabCompare: document.getElementById('tabCompare'),
     tabBrush: document.getElementById('tabBrush'),
+    tabDeskew: document.getElementById('tabDeskew'),
     brushControls: document.getElementById('brushControls'),
     brushRadius: document.getElementById('brushRadius'),
     brushRadiusVal: document.getElementById('brushRadiusVal'),
     btnBrushUndo: document.getElementById('btnBrushUndo'),
     btnBrushClear: document.getElementById('btnBrushClear'),
     brushHint: document.getElementById('brushHint'),
+
+    deskewControls: document.getElementById('deskewControls'),
+    btnDeskewAuto: document.getElementById('btnDeskewAuto'),
+    btnRotateLeft: document.getElementById('btnRotateLeft'),
+    btnRotateRight: document.getElementById('btnRotateRight'),
+    deskewAngle: document.getElementById('deskewAngle'),
+    deskewAngleVal: document.getElementById('deskewAngleVal'),
+    btnDeskewReset: document.getElementById('btnDeskewReset'),
+    btnDeskewApply: document.getElementById('btnDeskewApply'),
+    deskewHint: document.getElementById('deskewHint'),
+    canvasDeskew: document.getElementById('canvasDeskew'),
+    deskewOverlay: document.getElementById('deskewOverlay'),
+    deskewMask: document.getElementById('deskewMask'),
+    deskewGrid: document.getElementById('deskewGrid'),
+    deskewPoly: document.getElementById('deskewPoly'),
+    deskewHandles: Array.from(document.querySelectorAll('.deskew-handle')),
 
     metaResolution: document.getElementById('metaResolution'),
     metaTiming: document.getElementById('metaTiming'),
@@ -103,6 +126,8 @@
     valWhitening: document.getElementById('valWhitening'),
     optContrast: document.getElementById('optContrast'),
     valContrast: document.getElementById('valContrast'),
+    optSharpen: document.getElementById('optSharpen'),
+    valSharpen: document.getElementById('valSharpen'),
     optRemoveRed: document.getElementById('optRemoveRed'),
     optRedStrength: document.getElementById('optRedStrength'),
     valRedStrength: document.getElementById('valRedStrength'),
@@ -155,15 +180,22 @@
   }
 
   function addPageFromCanvas(sourceCanvas, name) {
+    const initialPreview = createPreviewCanvas(sourceCanvas);
     const page = {
       id: state.nextId++,
       name: name || `试卷_${state.nextId}.png`,
+      origSourceCanvas: sourceCanvas,
+      origPreviewCanvas: initialPreview,
       sourceCanvas: sourceCanvas,
-      previewCanvas: createPreviewCanvas(sourceCanvas),
+      previewCanvas: initialPreview,
       width: sourceCanvas.width,
       height: sourceCanvas.height,
       restoreStrokes: [],
-      thumbUrl: createThumbDataUrl(sourceCanvas)
+      thumbUrl: createThumbDataUrl(sourceCanvas),
+      deskewQuad: null,
+      deskewRot90: 0,
+      deskewFineAngle: 0,
+      isDeskewed: false
     };
     state.pages.push(page);
     return page;
@@ -215,6 +247,9 @@
       state.activeIndex = firstNewIndex;
       renderQueue();
       processActivePage();
+      if (state.mode === 'deskew') {
+        renderDeskewStage();
+      }
       showToast(`已导入 ${loaded} 张试卷，可批量一键排版 A4 PDF`);
     }
   }
@@ -255,6 +290,9 @@
           }
           renderQueue();
           processActivePage();
+          if (state.mode === 'deskew') {
+            renderDeskewStage();
+          }
         });
         item.appendChild(rmBtn);
       }
@@ -264,6 +302,9 @@
           state.activeIndex = idx;
           renderQueue();
           processActivePage();
+          if (state.mode === 'deskew') {
+            renderDeskewStage();
+          }
         }
       });
 
@@ -365,17 +406,157 @@
     els.labelAfter.style.opacity = state.splitPos > 90 ? '0' : '1';
   }
 
+  function formatAngleLabel(deg) {
+    const v = Number(deg) || 0;
+    return `${v > 0 ? '+' : ''}${v.toFixed(1)}°`;
+  }
+
+  function renderDeskewOverlay(quad) {
+    if (!quad || quad.length !== 4) return;
+    const pts = quad.map(function (p) {
+      return { x: p.x * 1000, y: p.y * 1000 };
+    });
+
+    const polyStr = pts.map(function (p) {
+      return `${p.x.toFixed(1)},${p.y.toFixed(1)}`;
+    }).join(' ');
+    els.deskewPoly.setAttribute('points', polyStr);
+
+    // Dimmed outside mask via even-odd fill rule
+    const maskPath =
+      `M0 0 H1000 V1000 H0 Z ` +
+      `M${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)} ` +
+      `L${pts[1].x.toFixed(1)} ${pts[1].y.toFixed(1)} ` +
+      `L${pts[2].x.toFixed(1)} ${pts[2].y.toFixed(1)} ` +
+      `L${pts[3].x.toFixed(1)} ${pts[3].y.toFixed(1)} Z`;
+    els.deskewMask.setAttribute('d', maskPath);
+
+    // 3x3 internal alignment grid
+    let gridHtml = '';
+    for (let k = 1; k <= 2; k++) {
+      const t = k / 3;
+      const topX = pts[0].x + (pts[1].x - pts[0].x) * t;
+      const topY = pts[0].y + (pts[1].y - pts[0].y) * t;
+      const botX = pts[3].x + (pts[2].x - pts[3].x) * t;
+      const botY = pts[3].y + (pts[2].y - pts[3].y) * t;
+      gridHtml += `<line x1="${topX.toFixed(1)}" y1="${topY.toFixed(1)}" x2="${botX.toFixed(1)}" y2="${botY.toFixed(1)}"></line>`;
+
+      const leftX = pts[0].x + (pts[3].x - pts[0].x) * t;
+      const leftY = pts[0].y + (pts[3].y - pts[0].y) * t;
+      const rightX = pts[1].x + (pts[2].x - pts[1].x) * t;
+      const rightY = pts[1].y + (pts[2].y - pts[1].y) * t;
+      gridHtml += `<line x1="${leftX.toFixed(1)}" y1="${leftY.toFixed(1)}" x2="${rightX.toFixed(1)}" y2="${rightY.toFixed(1)}"></line>`;
+    }
+    els.deskewGrid.innerHTML = gridHtml;
+
+    // Position the 4 corner handles
+    els.deskewHandles.forEach(function (handle) {
+      const idx = Number(handle.getAttribute('data-corner'));
+      const p = quad[idx];
+      if (!p) return;
+      handle.style.left = `${(p.x * 100).toFixed(3)}%`;
+      handle.style.top = `${(p.y * 100).toFixed(3)}%`;
+    });
+  }
+
+  function renderDeskewStage(autoDetectNow) {
+    const page = getActivePage();
+    if (!page) return;
+
+    const totalAngle = page.deskewRot90 + page.deskewFineAngle;
+    const rotatedPreview = Math.abs(totalAngle) > 1e-4
+      ? Deskew.rotateCanvas(page.origPreviewCanvas, totalAngle)
+      : page.origPreviewCanvas;
+
+    if (els.canvasDeskew.width !== rotatedPreview.width || els.canvasDeskew.height !== rotatedPreview.height) {
+      els.canvasDeskew.width = rotatedPreview.width;
+      els.canvasDeskew.height = rotatedPreview.height;
+    }
+    els.canvasDeskew.getContext('2d').drawImage(rotatedPreview, 0, 0);
+
+    if (!page.deskewQuad || autoDetectNow) {
+      page.deskewQuad = Deskew.detectPaperQuad(els.canvasDeskew);
+    }
+
+    els.deskewAngle.value = String(page.deskewFineAngle);
+    els.deskewAngleVal.textContent = formatAngleLabel(page.deskewFineAngle);
+    renderDeskewOverlay(page.deskewQuad);
+  }
+
+  function applyDeskewToActivePage() {
+    const page = getActivePage();
+    if (!page) return;
+
+    const t0 = performance.now();
+    const totalAngle = page.deskewRot90 + page.deskewFineAngle;
+    const rotatedFull = Math.abs(totalAngle) > 1e-4
+      ? Deskew.rotateCanvas(page.origSourceCanvas, totalAngle)
+      : page.origSourceCanvas;
+
+    const quad = page.deskewQuad || Deskew.getDefaultQuad();
+    const warpedFull = Deskew.warpPerspective(rotatedFull, quad);
+
+    page.sourceCanvas = warpedFull;
+    page.width = warpedFull.width;
+    page.height = warpedFull.height;
+    page.previewCanvas = createPreviewCanvas(warpedFull);
+    page.thumbUrl = createThumbDataUrl(warpedFull);
+    page.restoreStrokes = [];
+    page.isDeskewed = true;
+
+    renderQueue();
+    setMode('compare');
+    processActivePage();
+
+    const elapsed = Math.round(performance.now() - t0);
+    showToast(`已完成透视回正并洗卷 (${page.width}×${page.height}，耗时 ${elapsed}ms)`);
+  }
+
+  function resetDeskewOnActivePage() {
+    const page = getActivePage();
+    if (!page) return;
+
+    page.deskewRot90 = 0;
+    page.deskewFineAngle = 0;
+    page.deskewQuad = Deskew.getDefaultQuad();
+    page.isDeskewed = false;
+    page.sourceCanvas = page.origSourceCanvas;
+    page.width = page.origSourceCanvas.width;
+    page.height = page.origSourceCanvas.height;
+    page.previewCanvas = page.origPreviewCanvas;
+    page.thumbUrl = createThumbDataUrl(page.origSourceCanvas);
+    page.restoreStrokes = [];
+
+    renderQueue();
+    processActivePage();
+    if (state.mode === 'deskew') {
+      renderDeskewStage(false);
+    }
+    showToast('已重置为原始未矫正图像');
+  }
+
   function setMode(mode) {
     state.mode = mode;
     const isCompare = mode === 'compare';
+    const isBrush = mode === 'brush';
+    const isDeskew = mode === 'deskew';
 
     els.tabCompare.classList.toggle('active', isCompare);
     els.tabCompare.setAttribute('aria-selected', String(isCompare));
-    els.tabBrush.classList.toggle('active', !isCompare);
-    els.tabBrush.setAttribute('aria-selected', String(!isCompare));
+    els.tabBrush.classList.toggle('active', isBrush);
+    els.tabBrush.setAttribute('aria-selected', String(isBrush));
+    els.tabDeskew.classList.toggle('active', isDeskew);
+    els.tabDeskew.setAttribute('aria-selected', String(isDeskew));
 
-    els.brushControls.classList.toggle('hidden', isCompare);
-    els.brushHint.classList.toggle('hidden', isCompare);
+    els.brushControls.classList.toggle('hidden', !isBrush);
+    els.brushHint.classList.toggle('hidden', !isBrush);
+    els.deskewControls.classList.toggle('hidden', !isDeskew);
+    els.deskewHint.classList.toggle('hidden', !isDeskew);
+
+    els.canvasAfter.classList.toggle('hidden', isDeskew);
+    els.canvasDeskew.classList.toggle('hidden', !isDeskew);
+    els.deskewOverlay.classList.toggle('hidden', !isDeskew);
+
     els.beforeClip.classList.toggle('hidden', !isCompare);
     els.splitHandle.classList.toggle('hidden', !isCompare);
     els.labelBefore.classList.toggle('hidden', !isCompare);
@@ -383,10 +564,13 @@
     els.brushCursor.classList.add('hidden');
 
     els.canvasWrap.classList.toggle('compare-mode', isCompare);
-    els.canvasWrap.classList.toggle('brush-mode', !isCompare);
+    els.canvasWrap.classList.toggle('brush-mode', isBrush);
+    els.canvasWrap.classList.toggle('deskew-mode', isDeskew);
 
     if (isCompare) {
       setSplitPosition(state.splitPos);
+    } else if (isDeskew) {
+      renderDeskewStage(false);
     }
   }
 
@@ -397,6 +581,8 @@
     els.valWhitening.textContent = `${state.options.whitening}%`;
     els.optContrast.value = state.options.contrast;
     els.valContrast.textContent = `${state.options.contrast}%`;
+    els.optSharpen.value = state.options.sharpen;
+    els.valSharpen.textContent = `${state.options.sharpen}%`;
 
     els.optRemoveRed.checked = state.options.removeRed;
     els.optRedStrength.value = state.options.redStrength;
@@ -576,6 +762,79 @@
     // Mode Switching
     els.tabCompare.addEventListener('click', function () { setMode('compare'); });
     els.tabBrush.addEventListener('click', function () { setMode('brush'); });
+    els.tabDeskew.addEventListener('click', function () { setMode('deskew'); });
+
+    // Deskew Toolbar Actions
+    els.btnDeskewAuto.addEventListener('click', function () {
+      renderDeskewStage(true);
+      showToast('已自动定位试卷四角，可微调绿点后应用回正');
+    });
+    els.btnRotateLeft.addEventListener('click', function () {
+      const page = getActivePage();
+      if (!page) return;
+      page.deskewRot90 = (page.deskewRot90 + 270) % 360;
+      page.deskewQuad = null;
+      renderDeskewStage(true);
+    });
+    els.btnRotateRight.addEventListener('click', function () {
+      const page = getActivePage();
+      if (!page) return;
+      page.deskewRot90 = (page.deskewRot90 + 90) % 360;
+      page.deskewQuad = null;
+      renderDeskewStage(true);
+    });
+    els.deskewAngle.addEventListener('input', function () {
+      const page = getActivePage();
+      if (!page) return;
+      page.deskewFineAngle = Number(els.deskewAngle.value);
+      els.deskewAngleVal.textContent = formatAngleLabel(page.deskewFineAngle);
+      renderDeskewStage(false);
+    });
+    els.btnDeskewApply.addEventListener('click', applyDeskewToActivePage);
+    els.btnDeskewReset.addEventListener('click', resetDeskewOnActivePage);
+
+    // Interactive 4-Corner Handle Dragging (Mouse & Touch)
+    els.deskewHandles.forEach(function (handle) {
+      const cornerIdx = Number(handle.getAttribute('data-corner'));
+
+      handle.addEventListener('pointerdown', function (e) {
+        if (state.mode !== 'deskew') return;
+        if (e.button !== 0 && e.pointerType === 'mouse') return;
+        e.stopPropagation();
+        e.preventDefault();
+        handle.setPointerCapture(e.pointerId);
+        state.activeDeskewCorner = cornerIdx;
+        handle.classList.add('dragging');
+      });
+
+      handle.addEventListener('pointermove', function (e) {
+        if (state.mode !== 'deskew' || state.activeDeskewCorner !== cornerIdx) return;
+        const page = getActivePage();
+        if (!page || !page.deskewQuad) return;
+        e.stopPropagation();
+
+        const pt = getNormalizedPoint(e.clientX, e.clientY);
+        const candidate = page.deskewQuad.map(function (p, i) {
+          return i === cornerIdx ? { x: pt.x, y: pt.y } : { x: p.x, y: p.y };
+        });
+
+        if (Deskew.isValidQuad(candidate, 0.02)) {
+          page.deskewQuad = candidate;
+          renderDeskewOverlay(page.deskewQuad);
+        }
+      });
+
+      function endHandleDrag(e) {
+        if (state.activeDeskewCorner === cornerIdx) {
+          e.stopPropagation();
+          state.activeDeskewCorner = -1;
+          handle.classList.remove('dragging');
+        }
+      }
+
+      handle.addEventListener('pointerup', endHandleDrag);
+      handle.addEventListener('pointercancel', endHandleDrag);
+    });
 
     // Brush Controls
     els.brushRadius.addEventListener('input', function () {
@@ -600,6 +859,7 @@
 
     // Canvas Wrap Pointer Events (Split Slider OR Restore Brush)
     els.canvasWrap.addEventListener('pointerdown', function (e) {
+      if (state.mode === 'deskew') return;
       if (e.button !== 0 && e.pointerType === 'mouse') return;
       els.canvasWrap.setPointerCapture(e.pointerId);
 
@@ -608,7 +868,7 @@
         els.splitHandle.classList.add('dragging');
         const pt = getNormalizedPoint(e.clientX, e.clientY);
         setSplitPosition(pt.x * 100);
-      } else {
+      } else if (state.mode === 'brush') {
         const page = getActivePage();
         if (!page) return;
         state.isPainting = true;
@@ -627,11 +887,12 @@
     });
 
     els.canvasWrap.addEventListener('pointermove', function (e) {
+      if (state.mode === 'deskew') return;
       if (state.mode === 'compare') {
         if (!state.isDraggingSplit) return;
         const pt = getNormalizedPoint(e.clientX, e.clientY);
         setSplitPosition(pt.x * 100);
-      } else {
+      } else if (state.mode === 'brush') {
         updateBrushCursorPosition(e.clientX, e.clientY);
         if (!state.isPainting || !state.currentStroke) return;
         const pt = getNormalizedPoint(e.clientX, e.clientY);
@@ -709,6 +970,12 @@
     els.optContrast.addEventListener('input', function () {
       state.options.contrast = Number(els.optContrast.value);
       els.valContrast.textContent = `${state.options.contrast}%`;
+      clearActivePresetHighlight();
+      scheduleProcess();
+    });
+    els.optSharpen.addEventListener('input', function () {
+      state.options.sharpen = Number(els.optSharpen.value);
+      els.valSharpen.textContent = `${state.options.sharpen}%`;
       clearActivePresetHighlight();
       scheduleProcess();
     });

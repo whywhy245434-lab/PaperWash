@@ -73,6 +73,16 @@
               </svg>
               局部恢复画笔
             </button>
+            <button id="tabDeskew" class="mode-tab" type="button" role="tab" aria-selected="false">
+              <svg viewBox="0 0 16 16" width="15" height="15" fill="none" aria-hidden="true">
+                <path d="M3.2 3.2L12.5 2.2L13.8 13.5L2.2 12.6Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>
+                <circle cx="3.2" cy="3.2" r="1.4" fill="currentColor"/>
+                <circle cx="12.5" cy="2.2" r="1.4" fill="currentColor"/>
+                <circle cx="13.8" cy="13.5" r="1.4" fill="currentColor"/>
+                <circle cx="2.2" cy="12.6" r="1.4" fill="currentColor"/>
+              </svg>
+              📐 透视回正
+            </button>
           </div>
 
           <div id="brushControls" class="brush-controls hidden">
@@ -91,14 +101,59 @@
           </div>
         </div>
 
+        <!-- Deskew Compact Toolbar -->
+        <div id="deskewControls" class="deskew-toolbar hidden">
+          <div class="deskew-toolbar-group">
+            <button id="btnDeskewAuto" class="btn btn-secondary btn-sm" type="button">自动找四角</button>
+            <button id="btnRotateLeft" class="btn btn-secondary btn-sm" type="button" title="逆时针旋转 90°">↺ 左转90°</button>
+            <button id="btnRotateRight" class="btn btn-secondary btn-sm" type="button" title="顺时针旋转 90°">↻ 右转90°</button>
+            <label class="inline-slider deskew-angle-slider">
+              <span>微调旋转</span>
+              <input id="deskewAngle" type="range" min="-15" max="15" step="0.5" value="0">
+              <strong id="deskewAngleVal">0.0°</strong>
+            </label>
+          </div>
+          <div class="deskew-toolbar-actions">
+            <button id="btnDeskewReset" class="btn btn-ghost btn-sm" type="button">重置回正</button>
+            <button id="btnDeskewApply" class="btn btn-primary btn-sm" type="button">✓ 应用回正并洗卷</button>
+          </div>
+        </div>
+
         <!-- Hero Canvas Container -->
         <div id="canvasStage" class="canvas-stage" tabindex="0" aria-label="试卷清洗对比画布">
           <div id="canvasWrap" class="canvas-wrap">
             <!-- Base washed (+ restored) canvas -->
             <canvas id="canvasAfter" class="paper-canvas"></canvas>
+            <!-- Un-warped source canvas for 4-corner deskew mode -->
+            <canvas id="canvasDeskew" class="paper-canvas hidden"></canvas>
             <!-- Clipped original before canvas (visible on left side in compare mode) -->
             <div id="beforeClip" class="before-clip">
               <canvas id="canvasBefore" class="paper-canvas"></canvas>
+            </div>
+
+            <!-- Interactive 4-Corner Deskew Overlay -->
+            <div id="deskewOverlay" class="deskew-overlay hidden" aria-label="透视回正四角控制层">
+              <svg id="deskewSvg" class="deskew-svg" viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-hidden="true">
+                <path id="deskewMask" class="deskew-mask" fill-rule="evenodd" d=""></path>
+                <g id="deskewGrid" class="deskew-grid"></g>
+                <polygon id="deskewPoly" class="deskew-poly" points=""></polygon>
+              </svg>
+              <div class="deskew-handle" data-corner="0" role="slider" aria-label="左上角点">
+                <span class="deskew-dot"></span>
+                <span class="deskew-tag">左上</span>
+              </div>
+              <div class="deskew-handle" data-corner="1" role="slider" aria-label="右上角点">
+                <span class="deskew-dot"></span>
+                <span class="deskew-tag">右上</span>
+              </div>
+              <div class="deskew-handle" data-corner="2" role="slider" aria-label="右下角点">
+                <span class="deskew-dot"></span>
+                <span class="deskew-tag">右下</span>
+              </div>
+              <div class="deskew-handle" data-corner="3" role="slider" aria-label="左下角点">
+                <span class="deskew-dot"></span>
+                <span class="deskew-tag">左下</span>
+              </div>
             </div>
 
             <!-- Compare Labels -->
@@ -132,6 +187,11 @@
         <!-- Brush Mode Hint Banner -->
         <div id="brushHint" class="brush-hint hidden">
           <strong>局部恢复画笔已开启：</strong>在画面上涂抹，可将误擦的蓝色插图、公式框或红章无损还原（已保留去阴影漂白效果）。
+        </div>
+
+        <!-- Deskew Mode Hint Banner -->
+        <div id="deskewHint" class="brush-hint hidden">
+          <strong>透视回正模式：</strong>拖动四个绿色角点对准试卷边缘（或点击「自动找四角」/ 旋转微调），再点击<strong>「✓ 应用回正并洗卷」</strong>即可矫正为平整矩形。
         </div>
 
         <!-- Bottom Batch Queue Strip -->
@@ -184,6 +244,14 @@
               <strong id="valContrast">55%</strong>
             </div>
             <input id="optContrast" type="range" min="0" max="100" value="55">
+          </div>
+
+          <div class="control-group">
+            <div class="control-label">
+              <span>字迹清晰锐化（USM 去模糊）</span>
+              <strong id="valSharpen">45%</strong>
+            </div>
+            <input id="optSharpen" type="range" min="0" max="100" value="45">
           </div>
         </div>
 
@@ -254,6 +322,7 @@
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
   <script src="processor.js"></script>
+  <script src="deskew.js"></script>
   <script src="pdf_export.js"></script>
   <script src="sample_exam.js"></script>
   <script src="app.js"></script>
