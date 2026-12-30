@@ -11,10 +11,10 @@
 
   function getDefaultQuad() {
     return [
-      { x: 0.04, y: 0.04 }, // TL
-      { x: 0.96, y: 0.04 }, // TR
-      { x: 0.96, y: 0.96 }, // BR
-      { x: 0.04, y: 0.96 }  // BL
+      { x: 0.04, y: 0.04 }, // 0: TL
+      { x: 0.96, y: 0.04 }, // 1: TR
+      { x: 0.96, y: 0.96 }, // 2: BR
+      { x: 0.04, y: 0.96 }  // 3: BL
     ];
   }
 
@@ -30,12 +30,121 @@
   }
 
   /**
+   * Build default 8-point curved boundary model [TL, TR, BR, BL, TM, RM, BM, LM]
+   * from a 4-point quad [TL, TR, BR, BL].
+   */
+  function makeDefaultPoints8(quad4) {
+    const q = (quad4 && quad4.length === 4)
+      ? quad4.map(normalizePoint)
+      : getDefaultQuad();
+    const tl = q[0];
+    const tr = q[1];
+    const br = q[2];
+    const bl = q[3];
+    return [
+      { x: tl.x, y: tl.y },                               // 0: TL
+      { x: tr.x, y: tr.y },                               // 1: TR
+      { x: br.x, y: br.y },                               // 2: BR
+      { x: bl.x, y: bl.y },                               // 3: BL
+      { x: (tl.x + tr.x) * 0.5, y: (tl.y + tr.y) * 0.5 }, // 4: TM
+      { x: (tr.x + br.x) * 0.5, y: (tr.y + br.y) * 0.5 }, // 5: RM
+      { x: (bl.x + br.x) * 0.5, y: (bl.y + br.y) * 0.5 }, // 6: BM
+      { x: (tl.x + bl.x) * 0.5, y: (tl.y + bl.y) * 0.5 }  // 7: LM
+    ];
+  }
+
+  /**
+   * Normalize either an 8-element array [TL, TR, BR, BL, TM, RM, BM, LM]
+   * or an object { TL, TR, BR, BL, TM, RM, BM, LM } into a clean 8-element array.
+   */
+  function normalizePoints8(points8) {
+    if (!points8) return makeDefaultPoints8(getDefaultQuad());
+    if (Array.isArray(points8)) {
+      if (points8.length === 8) {
+        return points8.map(normalizePoint);
+      }
+      if (points8.length === 4) {
+        return makeDefaultPoints8(points8);
+      }
+      return makeDefaultPoints8(getDefaultQuad());
+    }
+    if (typeof points8 === 'object' && points8.TL && points8.TR && points8.BR && points8.BL) {
+      const tl = normalizePoint(points8.TL);
+      const tr = normalizePoint(points8.TR);
+      const br = normalizePoint(points8.BR);
+      const bl = normalizePoint(points8.BL);
+      const tm = points8.TM ? normalizePoint(points8.TM) : { x: (tl.x + tr.x) * 0.5, y: (tl.y + tr.y) * 0.5 };
+      const rm = points8.RM ? normalizePoint(points8.RM) : { x: (tr.x + br.x) * 0.5, y: (tr.y + br.y) * 0.5 };
+      const bm = points8.BM ? normalizePoint(points8.BM) : { x: (bl.x + br.x) * 0.5, y: (bl.y + br.y) * 0.5 };
+      const lm = points8.LM ? normalizePoint(points8.LM) : { x: (tl.x + bl.x) * 0.5, y: (tl.y + bl.y) * 0.5 };
+      return [tl, tr, br, bl, tm, rm, bm, lm];
+    }
+    return makeDefaultPoints8(getDefaultQuad());
+  }
+
+  /**
+   * Compute quadratic Bezier control point C so that B(0.5) passes directly through mid:
+   * B(t) = (1-t)^2 * P0 + 2(1-t)t * C + t^2 * P1  =>  C = 2*M - 0.5*(P0 + P1)
+   */
+  function bezierControlFromMid(p0, mid, p1) {
+    return {
+      x: 2 * mid.x - 0.5 * (p0.x + p1.x),
+      y: 2 * mid.y - 0.5 * (p0.y + p1.y)
+    };
+  }
+
+  /**
+   * Evaluate quadratic Bezier curve at parameter t in [0, 1].
+   */
+  function evalQuadBezier(p0, c, p1, t) {
+    const omt = 1 - t;
+    const w0 = omt * omt;
+    const w1 = 2 * omt * t;
+    const w2 = t * t;
+    return {
+      x: w0 * p0.x + w1 * c.x + w2 * p1.x,
+      y: w0 * p0.y + w1 * c.y + w2 * p1.y
+    };
+  }
+
+  /**
+   * Evaluate exact Bilinearly Blended Coons Patch P(u, v) for (u, v) in [0, 1]^2.
+   *
+   * P(u, v) = (1-v)*Top(u) + v*Bottom(u) + (1-u)*Left(v) + u*Right(v)
+   *         - [(1-u)(1-v)*TL + u(1-v)*TR + u*v*BR + (1-u)*v*BL]
+   */
+  function evalCoonsPatch(points8, u, v) {
+    const pts = normalizePoints8(points8);
+    const TL = pts[0], TR = pts[1], BR = pts[2], BL = pts[3];
+    const TM = pts[4], RM = pts[5], BM = pts[6], LM = pts[7];
+
+    const cTop = bezierControlFromMid(TL, TM, TR);
+    const cBot = bezierControlFromMid(BL, BM, BR);
+    const cLeft = bezierControlFromMid(TL, LM, BL);
+    const cRight = bezierControlFromMid(TR, RM, BR);
+
+    const top = evalQuadBezier(TL, cTop, TR, u);
+    const bot = evalQuadBezier(BL, cBot, BR, u);
+    const left = evalQuadBezier(TL, cLeft, BL, v);
+    const right = evalQuadBezier(TR, cRight, BR, v);
+
+    const omu = 1 - u;
+    const omv = 1 - v;
+
+    const bilinX = omu * omv * TL.x + u * omv * TR.x + u * v * BR.x + omu * v * BL.x;
+    const bilinY = omu * omv * TL.y + u * omv * TR.y + u * v * BR.y + omu * v * BL.y;
+
+    return {
+      x: omv * top.x + v * bot.x + omu * left.x + u * right.x - bilinX,
+      y: omv * top.y + v * bot.y + omu * left.y + u * right.y - bilinY
+    };
+  }
+
+  /**
    * Solve an 8x8 linear system A * x = b using Gaussian elimination with partial pivoting.
-   * A is a flat Float64Array(64) in row-major order, b is Float64Array(8).
    */
   function solveLinearSystem8(A, b) {
     const n = 8;
-    // Build augmented matrix 8 x 9
     const M = new Float64Array(n * (n + 1));
     for (let r = 0; r < n; r++) {
       for (let c = 0; c < n; c++) {
@@ -45,7 +154,6 @@
     }
 
     for (let col = 0; col < n; col++) {
-      // Partial pivoting
       let pivotRow = col;
       let maxVal = Math.abs(M[col * 9 + col]);
       for (let r = col + 1; r < n; r++) {
@@ -79,7 +187,6 @@
       }
     }
 
-    // Back-substitution
     const x = new Float64Array(n);
     for (let r = n - 1; r >= 0; r--) {
       let sum = M[r * 9 + n];
@@ -94,7 +201,6 @@
 
   /**
    * Compute 3x3 projective homography H mapping 4 source points to 4 destination points.
-   * Returns Float64Array(9) [h0..h7, 1], or null if degenerate.
    */
   function computeHomography(srcQuad, dstQuad) {
     if (!srcQuad || !dstQuad || srcQuad.length !== 4 || dstQuad.length !== 4) {
@@ -160,8 +266,8 @@
    * Check whether a normalized 4-point quad [TL, TR, BR, BL] is strictly convex and non-degenerate.
    */
   function isValidQuad(quad, minArea) {
-    if (!quad || quad.length !== 4) return false;
-    const pts = quad.map(normalizePoint);
+    if (!quad || quad.length < 4) return false;
+    const pts = quad.slice(0, 4).map(normalizePoint);
     for (let i = 0; i < 4; i++) {
       if (!Number.isFinite(pts[i].x) || !Number.isFinite(pts[i].y)) return false;
     }
@@ -185,7 +291,6 @@
     const threshold = typeof minArea === 'number' ? minArea : 0.04;
     if (area < threshold) return false;
 
-    // Ensure every edge has reasonable length
     for (let i = 0; i < 4; i++) {
       const a = pts[i];
       const b = pts[(i + 1) % 4];
@@ -197,12 +302,11 @@
   }
 
   /**
-   * Compute natural rectangular output dimensions from normalized quad corners,
-   * capped safely at maxLongEdge (default 2600px).
+   * Compute natural rectangular output dimensions from normalized quad corners.
    */
   function computeOutputDimensions(srcW, srcH, quadNormalized, maxLongEdge) {
     const cap = maxLongEdge || MAX_OUTPUT_LONG_EDGE;
-    const q = quadNormalized.map(function (p) {
+    const q = quadNormalized.slice(0, 4).map(function (p) {
       const np = normalizePoint(p);
       return { x: np.x * srcW, y: np.y * srcH };
     });
@@ -226,11 +330,56 @@
   }
 
   /**
+   * Estimate quadratic Bezier curve arc length in pixels via 16-segment chord sum.
+   */
+  function approxBezierLength(p0, c, p1) {
+    const steps = 16;
+    let len = 0;
+    let prev = p0;
+    for (let i = 1; i <= steps; i++) {
+      const cur = evalQuadBezier(p0, c, p1, i / steps);
+      len += Math.hypot(cur.x - prev.x, cur.y - prev.y);
+      prev = cur;
+    }
+    return len;
+  }
+
+  /**
+   * Compute natural rectangular output dimensions for an 8-point curved Coons surface
+   * using Bezier edge arc lengths, capped safely at maxLongEdge.
+   */
+  function computeCurvedOutputDimensions(srcW, srcH, points8, maxLongEdge) {
+    const cap = maxLongEdge || MAX_OUTPUT_LONG_EDGE;
+    const pts = normalizePoints8(points8).map(function (p) {
+      return { x: p.x * (srcW - 1), y: p.y * (srcH - 1) };
+    });
+
+    const TL = pts[0], TR = pts[1], BR = pts[2], BL = pts[3];
+    const TM = pts[4], RM = pts[5], BM = pts[6], LM = pts[7];
+
+    const topW = approxBezierLength(TL, bezierControlFromMid(TL, TM, TR), TR);
+    const botW = approxBezierLength(BL, bezierControlFromMid(BL, BM, BR), BR);
+    const leftH = approxBezierLength(TL, bezierControlFromMid(TL, LM, BL), BL);
+    const rightH = approxBezierLength(TR, bezierControlFromMid(TR, RM, BR), BR);
+
+    let outW = Math.max(16, Math.round(Math.max(topW, botW)));
+    let outH = Math.max(16, Math.round(Math.max(leftH, rightH)));
+
+    const longEdge = Math.max(outW, outH);
+    if (longEdge > cap) {
+      const scale = cap / longEdge;
+      outW = Math.max(16, Math.round(outW * scale));
+      outH = Math.max(16, Math.round(outH * scale));
+    }
+
+    return { width: outW, height: outH };
+  }
+
+  /**
    * Inverse bilinear-interpolated perspective warp on a raw RGBA Uint8ClampedArray buffer.
-   * Works identically in Node.js (tests) and Browser Canvas.
    */
   function warpPerspectiveBuffer(srcData, srcW, srcH, quadNormalized, outputW, outputH) {
-    const quad = isValidQuad(quadNormalized, 0.005) ? quadNormalized : getDefaultQuad();
+    const quad = isValidQuad(quadNormalized, 0.005) ? quadNormalized.slice(0, 4) : getDefaultQuad();
     const dims = (outputW && outputH)
       ? { width: Math.max(1, Math.round(outputW)), height: Math.max(1, Math.round(outputH)) }
       : computeOutputDimensions(srcW, srcH, quad, MAX_OUTPUT_LONG_EDGE);
@@ -253,12 +402,10 @@
       { x: 0, y: outH - 1 }
     ];
 
-    // Inverse mapping: destination rectangle pixel -> source image pixel
     const Hinv = computeHomography(dstRect, srcQuadPx);
     const dstData = new Uint8ClampedArray(outW * outH * 4);
 
     if (!Hinv) {
-      // Fallback: fill white
       dstData.fill(255);
       return { data: dstData, width: outW, height: outH };
     }
@@ -286,7 +433,6 @@
           const sy = numY / den;
 
           if (sx < -0.5 || sx > maxX + 0.5 || sy < -0.5 || sy > maxY + 0.5) {
-            // Outside source bounds -> crisp white paper fill
             dstData[outIdx] = 255;
             dstData[outIdx + 1] = 255;
             dstData[outIdx + 2] = 255;
@@ -333,7 +479,7 @@
   }
 
   /**
-   * Browser Canvas perspective warp wrapper.
+   * Browser Canvas perspective warp wrapper (4-corner homography).
    */
   function warpPerspective(sourceCanvas, quadNormalized, outputW, outputH) {
     const srcW = sourceCanvas.width;
@@ -342,6 +488,159 @@
     const srcImg = sctx.getImageData(0, 0, srcW, srcH);
 
     const warped = warpPerspectiveBuffer(srcImg.data, srcW, srcH, quadNormalized, outputW, outputH);
+    const outCanvas = document.createElement('canvas');
+    outCanvas.width = warped.width;
+    outCanvas.height = warped.height;
+    const octx = outCanvas.getContext('2d');
+    octx.putImageData(new ImageData(warped.data, warped.width, warped.height), 0, 0);
+    return outCanvas;
+  }
+
+  /**
+   * High-speed Coons Patch curved surface unwarping on a raw RGBA Uint8ClampedArray buffer.
+   * Flattens arched/curved/folded exam pages defined by 8 normalized boundary points
+   * [TL, TR, BR, BL, TM, RM, BM, LM] into a razor-flat rectangular sheet via bilinear sampling.
+   */
+  function warpCurvedSurfaceBuffer(srcData, srcW, srcH, points8, outputW, outputH) {
+    const normPts = normalizePoints8(points8);
+    const validPts = isValidQuad(normPts.slice(0, 4), 0.005)
+      ? normPts
+      : makeDefaultPoints8(getDefaultQuad());
+
+    const dims = (outputW && outputH)
+      ? { width: Math.max(1, Math.round(outputW)), height: Math.max(1, Math.round(outputH)) }
+      : computeCurvedOutputDimensions(srcW, srcH, validPts, MAX_OUTPUT_LONG_EDGE);
+
+    const outW = dims.width;
+    const outH = dims.height;
+    const maxX = srcW - 1;
+    const maxY = srcH - 1;
+
+    const px = validPts.map(function (p) {
+      return { x: p.x * maxX, y: p.y * maxY };
+    });
+
+    const TL = px[0], TR = px[1], BR = px[2], BL = px[3];
+    const TM = px[4], RM = px[5], BM = px[6], LM = px[7];
+
+    const cTop = bezierControlFromMid(TL, TM, TR);
+    const cBot = bezierControlFromMid(BL, BM, BR);
+    const cLeft = bezierControlFromMid(TL, LM, BL);
+    const cRight = bezierControlFromMid(TR, RM, BR);
+
+    // Precompute 1D Bezier edge LUTs for fast O(1)-per-pixel Coons evaluation
+    const topX = new Float64Array(outW);
+    const topY = new Float64Array(outW);
+    const botX = new Float64Array(outW);
+    const botY = new Float64Array(outW);
+    const uArr = new Float64Array(outW);
+    const denomU = outW > 1 ? outW - 1 : 1;
+
+    for (let ox = 0; ox < outW; ox++) {
+      const u = ox / denomU;
+      uArr[ox] = u;
+      const omu = 1 - u;
+      const w0 = omu * omu;
+      const w1 = 2 * omu * u;
+      const w2 = u * u;
+      topX[ox] = w0 * TL.x + w1 * cTop.x + w2 * TR.x;
+      topY[ox] = w0 * TL.y + w1 * cTop.y + w2 * TR.y;
+      botX[ox] = w0 * BL.x + w1 * cBot.x + w2 * BR.x;
+      botY[ox] = w0 * BL.y + w1 * cBot.y + w2 * BR.y;
+    }
+
+    const leftX = new Float64Array(outH);
+    const leftY = new Float64Array(outH);
+    const rightX = new Float64Array(outH);
+    const rightY = new Float64Array(outH);
+    const denomV = outH > 1 ? outH - 1 : 1;
+
+    for (let oy = 0; oy < outH; oy++) {
+      const v = oy / denomV;
+      const omv = 1 - v;
+      const w0 = omv * omv;
+      const w1 = 2 * omv * v;
+      const w2 = v * v;
+      leftX[oy] = w0 * TL.x + w1 * cLeft.x + w2 * BL.x;
+      leftY[oy] = w0 * TL.y + w1 * cLeft.y + w2 * BL.y;
+      rightX[oy] = w0 * TR.x + w1 * cRight.x + w2 * BR.x;
+      rightY[oy] = w0 * TR.y + w1 * cRight.y + w2 * BR.y;
+    }
+
+    const dstData = new Uint8ClampedArray(outW * outH * 4);
+
+    for (let oy = 0; oy < outH; oy++) {
+      const v = oy / denomV;
+      const omv = 1 - v;
+
+      // Algebraic hoisting:
+      // P(u,v) = (1-v)*Top(u) + v*Bot(u) + (1-u)*(Left(v) - ((1-v)*TL + v*BL)) + u*(Right(v) - ((1-v)*TR + v*BR))
+      const dlx = leftX[oy] - (omv * TL.x + v * BL.x);
+      const dly = leftY[oy] - (omv * TL.y + v * BL.y);
+      const drx = rightX[oy] - (omv * TR.x + v * BR.x);
+      const dry = rightY[oy] - (omv * TR.y + v * BR.y);
+
+      let outIdx = oy * outW * 4;
+
+      for (let ox = 0; ox < outW; ox++) {
+        const u = uArr[ox];
+        const omu = 1 - u;
+
+        const sx = omv * topX[ox] + v * botX[ox] + omu * dlx + u * drx;
+        const sy = omv * topY[ox] + v * botY[ox] + omu * dly + u * dry;
+
+        if (sx < -0.5 || sx > maxX + 0.5 || sy < -0.5 || sy > maxY + 0.5) {
+          dstData[outIdx] = 255;
+          dstData[outIdx + 1] = 255;
+          dstData[outIdx + 2] = 255;
+          dstData[outIdx + 3] = 255;
+        } else {
+          const cx = sx < 0 ? 0 : sx > maxX ? maxX : sx;
+          const cy = sy < 0 ? 0 : sy > maxY ? maxY : sy;
+
+          const x0 = cx | 0;
+          const y0 = cy | 0;
+          const x1 = x0 < maxX ? x0 + 1 : maxX;
+          const y1 = y0 < maxY ? y0 + 1 : maxY;
+
+          const fx = cx - x0;
+          const fy = cy - y0;
+          const omx = 1 - fx;
+          const omy = 1 - fy;
+
+          const w00 = omx * omy;
+          const w10 = fx * omy;
+          const w01 = omx * fy;
+          const w11 = fx * fy;
+
+          const i00 = (y0 * srcW + x0) * 4;
+          const i10 = (y0 * srcW + x1) * 4;
+          const i01 = (y1 * srcW + x0) * 4;
+          const i11 = (y1 * srcW + x1) * 4;
+
+          dstData[outIdx]     = srcData[i00]     * w00 + srcData[i10]     * w10 + srcData[i01]     * w01 + srcData[i11]     * w11 + 0.5;
+          dstData[outIdx + 1] = srcData[i00 + 1] * w00 + srcData[i10 + 1] * w10 + srcData[i01 + 1] * w01 + srcData[i11 + 1] * w11 + 0.5;
+          dstData[outIdx + 2] = srcData[i00 + 2] * w00 + srcData[i10 + 2] * w10 + srcData[i01 + 2] * w01 + srcData[i11 + 2] * w11 + 0.5;
+          dstData[outIdx + 3] = 255;
+        }
+
+        outIdx += 4;
+      }
+    }
+
+    return { data: dstData, width: outW, height: outH };
+  }
+
+  /**
+   * Browser Canvas Coons Patch curved surface dewarp wrapper.
+   */
+  function warpCurvedSurface(sourceCanvas, points8, outputW, outputH) {
+    const srcW = sourceCanvas.width;
+    const srcH = sourceCanvas.height;
+    const sctx = sourceCanvas.getContext('2d');
+    const srcImg = sctx.getImageData(0, 0, srcW, srcH);
+
+    const warped = warpCurvedSurfaceBuffer(srcImg.data, srcW, srcH, points8, outputW, outputH);
     const outCanvas = document.createElement('canvas');
     outCanvas.width = warped.width;
     outCanvas.height = warped.height;
@@ -382,7 +681,6 @@
     } else {
       outW = Math.ceil(sw * absCos + sh * absSin);
       outH = Math.ceil(sw * absSin + sh * absCos);
-      // Cap safely if huge
       const longEdge = Math.max(outW, outH);
       if (longEdge > MAX_OUTPUT_LONG_EDGE) {
         const s = MAX_OUTPUT_LONG_EDGE / longEdge;
@@ -406,21 +704,98 @@
   }
 
   /**
-   * Fast downsampled luminance + Sobel gradient + bright-paper convex-extremal heuristic
-   * to detect the 4 corners [TL, TR, BR, BL] of a bright sheet on a darker desk.
-   * Always falls back to a safe inset quad [0.04..0.96] if the paper already fills the frame
-   * or if detection is ambiguous, so it NEVER returns a degenerate quad.
+   * Compute Otsu's optimal global luminance threshold on a Float32Array(0..255).
+   */
+  function computeOtsuThreshold(luma) {
+    const hist = new Uint32Array(256);
+    const total = luma.length;
+    for (let i = 0; i < total; i++) {
+      const bin = clamp(Math.round(luma[i]), 0, 255);
+      hist[bin]++;
+    }
+
+    let sumAll = 0;
+    for (let t = 0; t < 256; t++) sumAll += t * hist[t];
+
+    let sumB = 0;
+    let wB = 0;
+    let maxVar = -1;
+    let bestT = 128;
+
+    for (let t = 0; t < 256; t++) {
+      wB += hist[t];
+      if (wB === 0) continue;
+      const wF = total - wB;
+      if (wF === 0) break;
+
+      sumB += t * hist[t];
+      const mB = sumB / wB;
+      const mF = (sumAll - sumB) / wF;
+      const diff = mB - mF;
+      const betweenVar = wB * wF * diff * diff;
+      if (betweenVar > maxVar) {
+        maxVar = betweenVar;
+        bestT = t;
+      }
+    }
+    return bestT;
+  }
+
+  /**
+   * Andrew's monotone chain 2D convex hull on an array of { x, y } points.
+   */
+  function convexHull(points) {
+    if (points.length <= 3) return points.slice();
+    const pts = points.slice().sort(function (a, b) {
+      return a.x === b.x ? a.y - b.y : a.x - b.x;
+    });
+
+    function cross(o, a, b) {
+      return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+    }
+
+    const lower = [];
+    for (let i = 0; i < pts.length; i++) {
+      const p = pts[i];
+      while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) {
+        lower.pop();
+      }
+      lower.push(p);
+    }
+
+    const upper = [];
+    for (let i = pts.length - 1; i >= 0; i--) {
+      const p = pts[i];
+      while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) {
+        upper.pop();
+      }
+      upper.push(p);
+    }
+
+    lower.pop();
+    upper.pop();
+    return lower.concat(upper);
+  }
+
+  /**
+   * Improved auto-corner detector:
+   * 1. Downsamples to <= 240px and computes luminance.
+   * 2. Uses Otsu optimal threshold blended with border/center adaptive contrast to separate
+   *    bright paper from darker desks (falling back cleanly if paper fills the frame).
+   * 3. Finds the largest bright connected component (eliminating stray desk reflections).
+   * 4. Computes the convex hull of that component's boundary and extracts the 4 optimal corners [TL, TR, BR, BL].
    */
   function detectPaperQuadFromBuffer(srcData, srcW, srcH) {
     const fallback = getDefaultQuad();
     if (!srcData || srcW < 16 || srcH < 16) return fallback;
 
-    const maxDim = 220;
+    const maxDim = 240;
     const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
     const dw = Math.max(16, Math.round(srcW * scale));
     const dh = Math.max(16, Math.round(srcH * scale));
+    const nPix = dw * dh;
 
-    const luma = new Float32Array(dw * dh);
+    const luma = new Float32Array(nPix);
     const stepX = srcW / dw;
     const stepY = srcH / dh;
 
@@ -433,7 +808,7 @@
       }
     }
 
-    // Measure border ring vs center brightness to check if there is a darker desk surrounding the sheet
+    // Compare border ring vs center brightness to check if a darker desk surrounds the sheet
     const borderMarginX = Math.max(2, Math.floor(dw * 0.04));
     const borderMarginY = Math.max(2, Math.floor(dh * 0.04));
     let borderSum = 0;
@@ -465,77 +840,153 @@
     const borderMean = borderSum / Math.max(1, borderCount);
     const centerMean = centerSum / Math.max(1, centerCount);
 
-    // If the photo already fills the frame (border is nearly as bright as center), use safe inset
-    if (centerMean - borderMean < 20) {
+    // If the sheet already fills the frame, return clean inset fallback
+    if (centerMean - borderMean < 18) {
       return fallback;
     }
 
-    // Compute adaptive brightness threshold + Sobel gradient support
-    const threshold = clamp(borderMean + (centerMean - borderMean) * 0.45, 70, 215);
-    const mask = new Uint8Array(dw * dh);
-    for (let i = 0; i < dw * dh; i++) {
+    // Guard against full-frame papers with a heavy shadow in one corner:
+    // A sheet lying on a darker desk has at least 3 of the 4 image-frame corners on the darker desk.
+    const patchW = Math.max(3, Math.floor(dw * 0.05));
+    const patchH = Math.max(3, Math.floor(dh * 0.05));
+    function patchMean(x0, y0) {
+      let s = 0, c = 0;
+      for (let y = y0; y < Math.min(dh, y0 + patchH); y++) {
+        for (let x = x0; x < Math.min(dw, x0 + patchW); x++) {
+          s += luma[y * dw + x];
+          c++;
+        }
+      }
+      return s / Math.max(1, c);
+    }
+    const frameCorners = [
+      patchMean(0, 0),
+      patchMean(dw - patchW, 0),
+      patchMean(dw - patchW, dh - patchH),
+      patchMean(0, dh - patchH)
+    ];
+    let darkFrameCorners = 0;
+    for (let i = 0; i < 4; i++) {
+      if (centerMean - frameCorners[i] >= 22) darkFrameCorners++;
+    }
+    if (darkFrameCorners < 3) {
+      return fallback;
+    }
+
+    // Otsu global threshold combined with local border-vs-center contrast
+    const otsuT = computeOtsuThreshold(luma);
+    const contrastT = borderMean + (centerMean - borderMean) * 0.42;
+    const threshold = clamp(otsuT * 0.65 + contrastT * 0.35, 65, 220);
+
+    const mask = new Uint8Array(nPix);
+    for (let i = 0; i < nPix; i++) {
       mask[i] = luma[i] >= threshold ? 1 : 0;
     }
 
-    // 3x3 morphological cleanup (keep pixels with >= 5 bright neighbors to remove desk noise)
-    const clean = new Uint8Array(dw * dh);
-    let paperCount = 0;
+    // 3x3 morphological majority filter (removes desk noise & fills tiny dark ink holes)
+    const clean = new Uint8Array(nPix);
     for (let y = 1; y < dh - 1; y++) {
       const row = y * dw;
       for (let x = 1; x < dw - 1; x++) {
         const i = row + x;
-        if (!mask[i]) continue;
         const n =
           mask[i - dw - 1] + mask[i - dw] + mask[i - dw + 1] +
           mask[i - 1]      + mask[i]      + mask[i + 1] +
           mask[i + dw - 1] + mask[i + dw] + mask[i + dw + 1];
-        if (n >= 5) {
-          clean[i] = 1;
-          paperCount++;
-        }
+        if (n >= 5) clean[i] = 1;
       }
     }
 
-    const areaRatio = paperCount / (dw * dh);
-    if (areaRatio < 0.14 || areaRatio > 0.96) {
+    // Connected-component labeling (BFS) to isolate the largest bright paper region
+    const visited = new Uint8Array(nPix);
+    const queue = new Int32Array(nPix);
+    let bestComp = null;
+    let bestSize = 0;
+
+    for (let start = 0; start < nPix; start++) {
+      if (!clean[start] || visited[start]) continue;
+
+      let head = 0;
+      let tail = 0;
+      queue[tail++] = start;
+      visited[start] = 1;
+
+      while (head < tail) {
+        const cur = queue[head++];
+        const cx = cur % dw;
+        const cy = (cur - cx) / dw;
+
+        if (cx > 0) {
+          const left = cur - 1;
+          if (clean[left] && !visited[left]) { visited[left] = 1; queue[tail++] = left; }
+        }
+        if (cx < dw - 1) {
+          const right = cur + 1;
+          if (clean[right] && !visited[right]) { visited[right] = 1; queue[tail++] = right; }
+        }
+        if (cy > 0) {
+          const up = cur - dw;
+          if (clean[up] && !visited[up]) { visited[up] = 1; queue[tail++] = up; }
+        }
+        if (cy < dh - 1) {
+          const down = cur + dw;
+          if (clean[down] && !visited[down]) { visited[down] = 1; queue[tail++] = down; }
+        }
+      }
+
+      if (tail > bestSize) {
+        bestSize = tail;
+        bestComp = queue.slice(0, tail);
+      }
+    }
+
+    const areaRatio = bestSize / nPix;
+    if (!bestComp || areaRatio < 0.14 || areaRatio > 0.96) {
       return fallback;
     }
 
-    // Find extremal paper boundary points (also verified by local Sobel edge or boundary transition)
+    // Mark largest component and extract its boundary points
+    const compMask = new Uint8Array(nPix);
+    for (let k = 0; k < bestComp.length; k++) {
+      compMask[bestComp[k]] = 1;
+    }
+
+    const boundaryPts = [];
+    for (let k = 0; k < bestComp.length; k++) {
+      const idx = bestComp[k];
+      const x = idx % dw;
+      const y = (idx - x) / dw;
+      if (
+        x === 0 || x === dw - 1 || y === 0 || y === dh - 1 ||
+        !compMask[idx - 1] || !compMask[idx + 1] || !compMask[idx - dw] || !compMask[idx + dw]
+      ) {
+        boundaryPts.push({ x, y });
+      }
+    }
+
+    if (boundaryPts.length < 8) {
+      return fallback;
+    }
+
+    // Compute convex hull of the paper boundary and pick the 4 extremal corners
+    const hull = convexHull(boundaryPts);
+    if (hull.length < 4) {
+      return fallback;
+    }
+
     let minSum = Infinity, tl = null;
     let maxDiff = -Infinity, tr = null;
     let maxSum = -Infinity, br = null;
     let minDiff = Infinity, bl = null;
 
-    for (let y = 1; y < dh - 1; y++) {
-      const row = y * dw;
-      for (let x = 1; x < dw - 1; x++) {
-        const i = row + x;
-        if (!clean[i]) continue;
-
-        // Only consider boundary pixels of the bright paper region
-        const isBoundary =
-          !clean[i - 1] || !clean[i + 1] || !clean[i - dw] || !clean[i + dw];
-        if (!isBoundary) continue;
-
-        // Sobel gradient check for crisp paper-desk boundary
-        const gx =
-          -luma[i - dw - 1] + luma[i - dw + 1] -
-          2 * luma[i - 1]   + 2 * luma[i + 1] -
-          luma[i + dw - 1]  + luma[i + dw + 1];
-        const gy =
-          -luma[i - dw - 1] - 2 * luma[i - dw] - luma[i - dw + 1] +
-          luma[i + dw - 1]  + 2 * luma[i + dw] + luma[i + dw + 1];
-        const grad = Math.abs(gx) + Math.abs(gy);
-        if (grad < 28) continue;
-
-        const sum = x + y;
-        const diff = x - y;
-        if (sum < minSum) { minSum = sum; tl = { x, y }; }
-        if (diff > maxDiff) { maxDiff = diff; tr = { x, y }; }
-        if (sum > maxSum) { maxSum = sum; br = { x, y }; }
-        if (diff < minDiff) { minDiff = diff; bl = { x, y }; }
-      }
+    for (let i = 0; i < hull.length; i++) {
+      const p = hull[i];
+      const sum = p.x + p.y;
+      const diff = p.x - p.y;
+      if (sum < minSum) { minSum = sum; tl = p; }
+      if (diff > maxDiff) { maxDiff = diff; tr = p; }
+      if (sum > maxSum) { maxSum = sum; br = p; }
+      if (diff < minDiff) { minDiff = diff; bl = p; }
     }
 
     if (!tl || !tr || !br || !bl) {
@@ -549,7 +1000,7 @@
       { x: clamp(bl.x / (dw - 1), 0.01, 0.99), y: clamp(bl.y / (dh - 1), 0.01, 0.99) }
     ];
 
-    if (!isValidQuad(quad, 0.15)) {
+    if (!isValidQuad(quad, 0.14)) {
       return fallback;
     }
 
@@ -570,12 +1021,20 @@
   return {
     MAX_OUTPUT_LONG_EDGE,
     getDefaultQuad,
+    makeDefaultPoints8,
+    normalizePoints8,
+    bezierControlFromMid,
+    evalQuadBezier,
+    evalCoonsPatch,
     computeHomography,
     applyHomography,
     isValidQuad,
     computeOutputDimensions,
+    computeCurvedOutputDimensions,
     warpPerspectiveBuffer,
     warpPerspective,
+    warpCurvedSurfaceBuffer,
+    warpCurvedSurface,
     rotateCanvas,
     detectPaperQuadFromBuffer,
     detectPaperQuad

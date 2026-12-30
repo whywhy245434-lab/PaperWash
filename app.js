@@ -51,15 +51,17 @@
 
   // Application State
   const state = {
-    pages: [],          // { id, name, origSourceCanvas, origPreviewCanvas, sourceCanvas, previewCanvas, width, height, restoreStrokes, thumbUrl, deskewQuad, deskewRot90, deskewFineAngle, isDeskewed }
+    pages: [],          // { id, name, origSourceCanvas, origPreviewCanvas, sourceCanvas, previewCanvas, width, height, restoreStrokes, thumbUrl, deskewPoints8, deskewRot90, deskewFineAngle, isDeskewed }
     activeIndex: 0,
     mode: 'compare',    // 'compare' | 'brush' | 'deskew'
+    deskewSubMode: 'coons8', // 'coons8' | 'quad4'
     splitPos: 50,       // 0..100
     brushRadiusPx: 28,  // display px (12..60)
     options: Object.assign({}, PRESETS.all),
     isDraggingSplit: false,
     isPainting: false,
-    activeDeskewCorner: -1,
+    activeDeskewHandle: -1,
+    hoverDeskewHandle: -1,
     currentStroke: null,
     // Offscreen processed preview buffers for active page
     previewWhitenedCanvas: document.createElement('canvas'),
@@ -87,6 +89,9 @@
     brushHint: document.getElementById('brushHint'),
 
     deskewControls: document.getElementById('deskewControls'),
+    btnModeQuad4: document.getElementById('btnModeQuad4'),
+    btnModeCoons8: document.getElementById('btnModeCoons8'),
+    btnStraightenEdges: document.getElementById('btnStraightenEdges'),
     btnDeskewAuto: document.getElementById('btnDeskewAuto'),
     btnRotateLeft: document.getElementById('btnRotateLeft'),
     btnRotateRight: document.getElementById('btnRotateRight'),
@@ -97,10 +102,7 @@
     deskewHint: document.getElementById('deskewHint'),
     canvasDeskew: document.getElementById('canvasDeskew'),
     deskewOverlay: document.getElementById('deskewOverlay'),
-    deskewMask: document.getElementById('deskewMask'),
-    deskewGrid: document.getElementById('deskewGrid'),
-    deskewPoly: document.getElementById('deskewPoly'),
-    deskewHandles: Array.from(document.querySelectorAll('.deskew-handle')),
+    deskewOverlayCanvas: document.getElementById('deskewOverlayCanvas'),
 
     metaResolution: document.getElementById('metaResolution'),
     metaTiming: document.getElementById('metaTiming'),
@@ -192,7 +194,7 @@
       height: sourceCanvas.height,
       restoreStrokes: [],
       thumbUrl: createThumbDataUrl(sourceCanvas),
-      deskewQuad: null,
+      deskewPoints8: null,
       deskewRot90: 0,
       deskewFineAngle: 0,
       isDeskewed: false
@@ -411,52 +413,311 @@
     return `${v > 0 ? '+' : ''}${v.toFixed(1)}°`;
   }
 
-  function renderDeskewOverlay(quad) {
-    if (!quad || quad.length !== 4) return;
-    const pts = quad.map(function (p) {
-      return { x: p.x * 1000, y: p.y * 1000 };
-    });
+  const DESKEW_HIT_RADIUS_PX = 38;
+  const HANDLE_LABELS = ['左上', '右上', '右下', '左下', '上曲率', '右曲率', '下曲率', '左曲率'];
 
-    const polyStr = pts.map(function (p) {
-      return `${p.x.toFixed(1)},${p.y.toFixed(1)}`;
-    }).join(' ');
-    els.deskewPoly.setAttribute('points', polyStr);
+  function syncDeskewSubModeUI() {
+    const isCoons = state.deskewSubMode === 'coons8';
+    els.btnModeCoons8.classList.toggle('active', isCoons);
+    els.btnModeQuad4.classList.toggle('active', !isCoons);
+    els.btnStraightenEdges.classList.toggle('hidden', !isCoons);
+    els.deskewHint.innerHTML = isCoons
+      ? '<strong>透视与曲面展平模式（Coons 曲面）：</strong>拖动<strong>绿色圆点</strong>对齐试卷四角、拖动<strong>琥珀色菱形中点</strong>贴合卷曲/拱起书脊边缘（拖动时自动弹出 <strong>3× 十字放大镜</strong>精准对位），再点击<strong>「✓ 应用展平并洗卷」</strong>即可拉直展平。'
+      : '<strong>四点平面回正模式（单应性矫正）：</strong>拖动四个<strong>绿色圆点</strong>对齐平整斜拍试卷四角（拖动时自动弹出 <strong>3× 十字放大镜</strong>精准对位），再点击<strong>「✓ 应用展平并洗卷」</strong>即可矫正为矩形。';
+  }
 
-    // Dimmed outside mask via even-odd fill rule
-    const maskPath =
-      `M0 0 H1000 V1000 H0 Z ` +
-      `M${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)} ` +
-      `L${pts[1].x.toFixed(1)} ${pts[1].y.toFixed(1)} ` +
-      `L${pts[2].x.toFixed(1)} ${pts[2].y.toFixed(1)} ` +
-      `L${pts[3].x.toFixed(1)} ${pts[3].y.toFixed(1)} Z`;
-    els.deskewMask.setAttribute('d', maskPath);
+  function drawLoupeOnOverlay(ctx, dispW, dispH, handleIdx, hx, hy) {
+    const R = 64; // 128px circular 3x magnifier loupe
+    const dia = R * 2;
+    const isMid = handleIdx >= 4;
+    const accentColor = isMid ? '#D97706' : '#059669';
 
-    // 3x3 internal alignment grid
-    let gridHtml = '';
-    for (let k = 1; k <= 2; k++) {
-      const t = k / 3;
-      const topX = pts[0].x + (pts[1].x - pts[0].x) * t;
-      const topY = pts[0].y + (pts[1].y - pts[0].y) * t;
-      const botX = pts[3].x + (pts[2].x - pts[3].x) * t;
-      const botY = pts[3].y + (pts[2].y - pts[3].y) * t;
-      gridHtml += `<line x1="${topX.toFixed(1)}" y1="${topY.toFixed(1)}" x2="${botX.toFixed(1)}" y2="${botY.toFixed(1)}"></line>`;
-
-      const leftX = pts[0].x + (pts[3].x - pts[0].x) * t;
-      const leftY = pts[0].y + (pts[3].y - pts[0].y) * t;
-      const rightX = pts[1].x + (pts[2].x - pts[1].x) * t;
-      const rightY = pts[1].y + (pts[2].y - pts[1].y) * t;
-      gridHtml += `<line x1="${leftX.toFixed(1)}" y1="${leftY.toFixed(1)}" x2="${rightX.toFixed(1)}" y2="${rightY.toFixed(1)}"></line>`;
+    // Position cleanly above the dragged handle so finger/cursor never blocks it;
+    // flip below if near the top edge, and clamp horizontally within canvas bounds.
+    let lx = Math.max(R + 8, Math.min(dispW - R - 8, hx));
+    let ly = hy - R - 34;
+    if (ly - R < 8) {
+      ly = Math.min(dispH - R - 8, hy + R + 34);
     }
-    els.deskewGrid.innerHTML = gridHtml;
 
-    // Position the 4 corner handles
-    els.deskewHandles.forEach(function (handle) {
-      const idx = Number(handle.getAttribute('data-corner'));
-      const p = quad[idx];
-      if (!p) return;
-      handle.style.left = `${(p.x * 100).toFixed(3)}%`;
-      handle.style.top = `${(p.y * 100).toFixed(3)}%`;
+    const srcW = els.canvasDeskew.width;
+    const srcH = els.canvasDeskew.height;
+    if (srcW < 2 || srcH < 2) return;
+
+    const sxCenter = (hx / Math.max(1, dispW)) * srcW;
+    const syCenter = (hy / Math.max(1, dispH)) * srcH;
+    // 3x magnification relative to display scale
+    const zoom = 3;
+    const sampleW = (dia / zoom) * (srcW / Math.max(1, dispW));
+    const sampleH = (dia / zoom) * (srcH / Math.max(1, dispH));
+
+    ctx.save();
+    // Drop shadow behind loupe
+    ctx.shadowColor = 'rgba(17, 24, 39, 0.34)';
+    ctx.shadowBlur = 16;
+    ctx.shadowOffsetY = 5;
+    ctx.beginPath();
+    ctx.arc(lx, ly, R, 0, Math.PI * 2);
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fill();
+    ctx.restore();
+
+    // Clip and draw magnified source pixels
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(lx, ly, R - 1, 0, Math.PI * 2);
+    ctx.clip();
+
+    ctx.fillStyle = '#F3F4F6';
+    ctx.fillRect(lx - R, ly - R, dia, dia);
+
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(
+      els.canvasDeskew,
+      sxCenter - sampleW * 0.5,
+      syCenter - sampleH * 0.5,
+      sampleW,
+      sampleH,
+      lx - R,
+      ly - R,
+      dia,
+      dia
+    );
+
+    // Subtle concentric reticle ring inside loupe
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.65)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.arc(lx, ly, 12, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Razor-thin crosshair with 3px center gap so the exact pixel stays unobstructed
+    const gap = 3.5;
+    const arm = 26;
+    ctx.lineWidth = 2.4;
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+    ctx.beginPath();
+    ctx.moveTo(lx - arm, ly); ctx.lineTo(lx - gap, ly);
+    ctx.moveTo(lx + gap, ly); ctx.lineTo(lx + arm, ly);
+    ctx.moveTo(lx, ly - arm); ctx.lineTo(lx, ly - gap);
+    ctx.moveTo(lx, ly + gap); ctx.lineTo(lx, ly + arm);
+    ctx.stroke();
+
+    ctx.lineWidth = 1.2;
+    ctx.strokeStyle = accentColor;
+    ctx.beginPath();
+    ctx.moveTo(lx - arm, ly); ctx.lineTo(lx - gap, ly);
+    ctx.moveTo(lx + gap, ly); ctx.lineTo(lx + arm, ly);
+    ctx.moveTo(lx, ly - arm); ctx.lineTo(lx, ly - gap);
+    ctx.moveTo(lx, ly + gap); ctx.lineTo(lx, ly + arm);
+    ctx.stroke();
+
+    // Bottom badge inside loupe
+    const badgeText = `3× ${HANDLE_LABELS[handleIdx] || ''}`;
+    ctx.font = '600 10.5px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = 'rgba(17, 24, 39, 0.78)';
+    ctx.fillRect(lx - R, ly + R - 20, dia, 20);
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillText(badgeText, lx, ly + R - 10);
+
+    ctx.restore();
+
+    // Crisp outer ring
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(lx, ly, R, 0, Math.PI * 2);
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = accentColor;
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(lx, ly, R - 2.2, 0, Math.PI * 2);
+    ctx.lineWidth = 1.4;
+    ctx.strokeStyle = '#FFFFFF';
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function renderDeskewOverlay(points8) {
+    if (!points8 || points8.length < 4) return;
+    const canvas = els.deskewOverlayCanvas;
+    const rect = els.canvasDeskew.getBoundingClientRect();
+    const dispW = rect.width || els.canvasDeskew.width || 600;
+    const dispH = rect.height || els.canvasDeskew.height || 800;
+    if (dispW < 2 || dispH < 2) return;
+
+    const dpr = Math.min(2.5, window.devicePixelRatio || 1);
+    const backingW = Math.round(dispW * dpr);
+    const backingH = Math.round(dispH * dpr);
+    if (canvas.width !== backingW || canvas.height !== backingH) {
+      canvas.width = backingW;
+      canvas.height = backingH;
+    }
+
+    const ctx = canvas.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, dispW, dispH);
+
+    const isCoons = state.deskewSubMode === 'coons8';
+    const effNorm = isCoons
+      ? Deskew.normalizePoints8(points8)
+      : Deskew.makeDefaultPoints8(points8.slice(0, 4));
+
+    const pts = effNorm.map(function (p) {
+      return { x: p.x * dispW, y: p.y * dispH };
     });
+
+    const TL = pts[0], TR = pts[1], BR = pts[2], BL = pts[3];
+    const TM = pts[4], RM = pts[5], BM = pts[6], LM = pts[7];
+
+    const cTop = Deskew.bezierControlFromMid(TL, TM, TR);
+    const cRight = Deskew.bezierControlFromMid(TR, RM, BR);
+    const cBot = Deskew.bezierControlFromMid(BL, BM, BR);
+    const cLeft = Deskew.bezierControlFromMid(TL, LM, BL);
+
+    // 1. Dimmed outside mask via even-odd fill rule
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, 0, dispW, dispH);
+    ctx.moveTo(TL.x, TL.y);
+    ctx.quadraticCurveTo(cTop.x, cTop.y, TR.x, TR.y);
+    ctx.quadraticCurveTo(cRight.x, cRight.y, BR.x, BR.y);
+    ctx.quadraticCurveTo(cBot.x, cBot.y, BL.x, BL.y);
+    ctx.quadraticCurveTo(cLeft.x, cLeft.y, TL.x, TL.y);
+    ctx.closePath();
+    ctx.fillStyle = 'rgba(17, 24, 39, 0.44)';
+    ctx.fill('evenodd');
+    ctx.restore();
+
+    // 2. Internal 4x4 curved Coons grid (shows curved paper lines straightening in real time)
+    ctx.save();
+    ctx.strokeStyle = 'rgba(5, 150, 105, 0.45)';
+    ctx.lineWidth = 1.25;
+    ctx.setLineDash([5, 4]);
+    const steps = 24;
+
+    for (let k = 1; k <= 3; k++) {
+      const frac = k / 4;
+      // Vertical iso-curve u = frac
+      ctx.beginPath();
+      for (let s = 0; s <= steps; s++) {
+        const p = Deskew.evalCoonsPatch(effNorm, frac, s / steps);
+        const px = p.x * dispW;
+        const py = p.y * dispH;
+        if (s === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.stroke();
+
+      // Horizontal iso-curve v = frac
+      ctx.beginPath();
+      for (let s = 0; s <= steps; s++) {
+        const p = Deskew.evalCoonsPatch(effNorm, s / steps, frac);
+        const px = p.x * dispW;
+        const py = p.y * dispH;
+        if (s === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // 3. Smooth curved Bezier boundary (white halo + emerald #059669 stroke)
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(TL.x, TL.y);
+    ctx.quadraticCurveTo(cTop.x, cTop.y, TR.x, TR.y);
+    ctx.quadraticCurveTo(cRight.x, cRight.y, BR.x, BR.y);
+    ctx.quadraticCurveTo(cBot.x, cBot.y, BL.x, BL.y);
+    ctx.quadraticCurveTo(cLeft.x, cLeft.y, TL.x, TL.y);
+    ctx.closePath();
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+    ctx.stroke();
+    ctx.lineWidth = 2.4;
+    ctx.strokeStyle = '#059669';
+    ctx.stroke();
+    ctx.restore();
+
+    // 4. Draw 4 edge midpoint diamond handles (amber #D97706) in 8-point Coons mode
+    if (isCoons) {
+      for (let i = 4; i < 8; i++) {
+        const p = pts[i];
+        const isActive = state.activeDeskewHandle === i;
+        const isHover = state.hoverDeskewHandle === i;
+        const r = isActive ? 10.5 : isHover ? 10 : 9;
+
+        ctx.save();
+        ctx.translate(p.x, p.y);
+        ctx.rotate(Math.PI / 4);
+        ctx.shadowColor = 'rgba(17, 24, 39, 0.30)';
+        ctx.shadowBlur = 6;
+        ctx.shadowOffsetY = 2;
+        ctx.fillStyle = isActive ? '#B45309' : '#D97706';
+        ctx.strokeStyle = '#FFFFFF';
+        ctx.lineWidth = 2.4;
+        ctx.beginPath();
+        ctx.roundRect(-r * 0.78, -r * 0.78, r * 1.56, r * 1.56, 2.5);
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    // 5. Draw 4 crisp emerald corner rings (12px visible ring)
+    for (let i = 0; i < 4; i++) {
+      const p = pts[i];
+      const isActive = state.activeDeskewHandle === i;
+      const isHover = state.hoverDeskewHandle === i;
+      const r = isActive ? 13 : isHover ? 12.5 : 11.5;
+
+      ctx.save();
+      ctx.shadowColor = 'rgba(17, 24, 39, 0.32)';
+      ctx.shadowBlur = 7;
+      ctx.shadowOffsetY = 2;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+      ctx.fillStyle = isActive ? 'rgba(5, 150, 105, 0.25)' : 'rgba(255, 255, 255, 0.88)';
+      ctx.fill();
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = isActive ? '#047857' : '#059669';
+      ctx.stroke();
+      ctx.restore();
+
+      // Tiny exact center dot
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 2.5, 0, Math.PI * 2);
+      ctx.fillStyle = '#059669';
+      ctx.fill();
+      ctx.restore();
+
+      // Compact corner label pill
+      const tag = HANDLE_LABELS[i];
+      const tagY = (i === 0 || i === 1) ? Math.max(14, p.y - r - 12) : Math.min(dispH - 14, p.y + r + 12);
+      const tagX = Math.max(22, Math.min(dispW - 22, p.x));
+      ctx.save();
+      ctx.font = '600 10.5px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+      const tw = ctx.measureText(tag).width + 12;
+      ctx.fillStyle = 'rgba(17, 24, 39, 0.82)';
+      ctx.beginPath();
+      ctx.roundRect(tagX - tw * 0.5, tagY - 9, tw, 18, 9);
+      ctx.fill();
+      ctx.fillStyle = '#FFFFFF';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(tag, tagX, tagY + 0.5);
+      ctx.restore();
+    }
+
+    // 6. Real-time 128px circular 3x magnifier loupe while dragging ANY handle
+    if (state.activeDeskewHandle >= 0 && state.activeDeskewHandle < pts.length) {
+      const hp = pts[state.activeDeskewHandle];
+      drawLoupeOnOverlay(ctx, dispW, dispH, state.activeDeskewHandle, hp.x, hp.y);
+    }
   }
 
   function renderDeskewStage(autoDetectNow) {
@@ -474,13 +735,21 @@
     }
     els.canvasDeskew.getContext('2d').drawImage(rotatedPreview, 0, 0);
 
-    if (!page.deskewQuad || autoDetectNow) {
-      page.deskewQuad = Deskew.detectPaperQuad(els.canvasDeskew);
+    if (!page.deskewPoints8 || autoDetectNow) {
+      const detectedQuad = Deskew.detectPaperQuad(els.canvasDeskew);
+      page.deskewPoints8 = Deskew.makeDefaultPoints8(detectedQuad);
     }
 
     els.deskewAngle.value = String(page.deskewFineAngle);
     els.deskewAngleVal.textContent = formatAngleLabel(page.deskewFineAngle);
-    renderDeskewOverlay(page.deskewQuad);
+    syncDeskewSubModeUI();
+    // Wait one layout frame if canvas was just un-hidden so boundingClientRect is exact
+    renderDeskewOverlay(page.deskewPoints8);
+    requestAnimationFrame(function () {
+      if (state.mode === 'deskew' && page.deskewPoints8) {
+        renderDeskewOverlay(page.deskewPoints8);
+      }
+    });
   }
 
   function applyDeskewToActivePage() {
@@ -493,8 +762,11 @@
       ? Deskew.rotateCanvas(page.origSourceCanvas, totalAngle)
       : page.origSourceCanvas;
 
-    const quad = page.deskewQuad || Deskew.getDefaultQuad();
-    const warpedFull = Deskew.warpPerspective(rotatedFull, quad);
+    const pts8 = page.deskewPoints8 || Deskew.makeDefaultPoints8(Deskew.getDefaultQuad());
+    const isCoons = state.deskewSubMode === 'coons8';
+    const warpedFull = isCoons
+      ? Deskew.warpCurvedSurface(rotatedFull, pts8)
+      : Deskew.warpPerspective(rotatedFull, pts8.slice(0, 4));
 
     page.sourceCanvas = warpedFull;
     page.width = warpedFull.width;
@@ -509,7 +781,8 @@
     processActivePage();
 
     const elapsed = Math.round(performance.now() - t0);
-    showToast(`已完成透视回正并洗卷 (${page.width}×${page.height}，耗时 ${elapsed}ms)`);
+    const label = isCoons ? '八点曲面展平' : '四点透视回正';
+    showToast(`已完成${label}并洗卷 (${page.width}×${page.height}，耗时 ${elapsed}ms)`);
   }
 
   function resetDeskewOnActivePage() {
@@ -518,7 +791,7 @@
 
     page.deskewRot90 = 0;
     page.deskewFineAngle = 0;
-    page.deskewQuad = Deskew.getDefaultQuad();
+    page.deskewPoints8 = Deskew.makeDefaultPoints8(Deskew.getDefaultQuad());
     page.isDeskewed = false;
     page.sourceCanvas = page.origSourceCanvas;
     page.width = page.origSourceCanvas.width;
@@ -765,22 +1038,41 @@
     els.tabDeskew.addEventListener('click', function () { setMode('deskew'); });
 
     // Deskew Toolbar Actions
+    els.btnModeQuad4.addEventListener('click', function () {
+      state.deskewSubMode = 'quad4';
+      syncDeskewSubModeUI();
+      const page = getActivePage();
+      if (page && page.deskewPoints8) renderDeskewOverlay(page.deskewPoints8);
+    });
+    els.btnModeCoons8.addEventListener('click', function () {
+      state.deskewSubMode = 'coons8';
+      syncDeskewSubModeUI();
+      const page = getActivePage();
+      if (page && page.deskewPoints8) renderDeskewOverlay(page.deskewPoints8);
+    });
+    els.btnStraightenEdges.addEventListener('click', function () {
+      const page = getActivePage();
+      if (!page || !page.deskewPoints8) return;
+      page.deskewPoints8 = Deskew.makeDefaultPoints8(page.deskewPoints8.slice(0, 4));
+      renderDeskewOverlay(page.deskewPoints8);
+      showToast('已拉直四条边缘（曲率已重置）');
+    });
     els.btnDeskewAuto.addEventListener('click', function () {
       renderDeskewStage(true);
-      showToast('已自动定位试卷四角，可微调绿点后应用回正');
+      showToast('已自动定位试卷四角，可拖动绿点/琥珀点微调');
     });
     els.btnRotateLeft.addEventListener('click', function () {
       const page = getActivePage();
       if (!page) return;
       page.deskewRot90 = (page.deskewRot90 + 270) % 360;
-      page.deskewQuad = null;
+      page.deskewPoints8 = null;
       renderDeskewStage(true);
     });
     els.btnRotateRight.addEventListener('click', function () {
       const page = getActivePage();
       if (!page) return;
       page.deskewRot90 = (page.deskewRot90 + 90) % 360;
-      page.deskewQuad = null;
+      page.deskewPoints8 = null;
       renderDeskewStage(true);
     });
     els.deskewAngle.addEventListener('input', function () {
@@ -793,47 +1085,126 @@
     els.btnDeskewApply.addEventListener('click', applyDeskewToActivePage);
     els.btnDeskewReset.addEventListener('click', resetDeskewOnActivePage);
 
-    // Interactive 4-Corner Handle Dragging (Mouse & Touch)
-    els.deskewHandles.forEach(function (handle) {
-      const cornerIdx = Number(handle.getAttribute('data-corner'));
+    // Interactive 8-Point Curved Surface & 4-Corner Handle Dragging (38px Hit Target + 3x Loupe)
+    function findNearestDeskewHandle(clientX, clientY, points8) {
+      const rect = els.canvasDeskew.getBoundingClientRect();
+      const px = clientX - rect.left;
+      const py = clientY - rect.top;
+      const maxCount = state.deskewSubMode === 'coons8' ? 8 : 4;
+      let bestIdx = -1;
+      let bestDist = DESKEW_HIT_RADIUS_PX;
 
-      handle.addEventListener('pointerdown', function (e) {
-        if (state.mode !== 'deskew') return;
-        if (e.button !== 0 && e.pointerType === 'mouse') return;
-        e.stopPropagation();
-        e.preventDefault();
-        handle.setPointerCapture(e.pointerId);
-        state.activeDeskewCorner = cornerIdx;
-        handle.classList.add('dragging');
-      });
-
-      handle.addEventListener('pointermove', function (e) {
-        if (state.mode !== 'deskew' || state.activeDeskewCorner !== cornerIdx) return;
-        const page = getActivePage();
-        if (!page || !page.deskewQuad) return;
-        e.stopPropagation();
-
-        const pt = getNormalizedPoint(e.clientX, e.clientY);
-        const candidate = page.deskewQuad.map(function (p, i) {
-          return i === cornerIdx ? { x: pt.x, y: pt.y } : { x: p.x, y: p.y };
-        });
-
-        if (Deskew.isValidQuad(candidate, 0.02)) {
-          page.deskewQuad = candidate;
-          renderDeskewOverlay(page.deskewQuad);
-        }
-      });
-
-      function endHandleDrag(e) {
-        if (state.activeDeskewCorner === cornerIdx) {
-          e.stopPropagation();
-          state.activeDeskewCorner = -1;
-          handle.classList.remove('dragging');
+      for (let i = 0; i < maxCount; i++) {
+        const hx = points8[i].x * rect.width;
+        const hy = points8[i].y * rect.height;
+        const d = Math.hypot(px - hx, py - hy);
+        if (d <= bestDist) {
+          bestDist = d;
+          bestIdx = i;
         }
       }
+      return bestIdx;
+    }
 
-      handle.addEventListener('pointerup', endHandleDrag);
-      handle.addEventListener('pointercancel', endHandleDrag);
+    els.deskewOverlayCanvas.addEventListener('pointerdown', function (e) {
+      if (state.mode !== 'deskew') return;
+      if (e.button !== 0 && e.pointerType === 'mouse') return;
+      const page = getActivePage();
+      if (!page || !page.deskewPoints8) return;
+
+      const hitIdx = findNearestDeskewHandle(e.clientX, e.clientY, page.deskewPoints8);
+      if (hitIdx < 0) return;
+
+      e.stopPropagation();
+      e.preventDefault();
+      els.deskewOverlayCanvas.setPointerCapture(e.pointerId);
+      state.activeDeskewHandle = hitIdx;
+      state.hoverDeskewHandle = hitIdx;
+      els.deskewOverlayCanvas.style.cursor = 'grabbing';
+      renderDeskewOverlay(page.deskewPoints8);
+    });
+
+    els.deskewOverlayCanvas.addEventListener('pointermove', function (e) {
+      if (state.mode !== 'deskew') return;
+      const page = getActivePage();
+      if (!page || !page.deskewPoints8) return;
+
+      if (state.activeDeskewHandle < 0) {
+        const hitIdx = findNearestDeskewHandle(e.clientX, e.clientY, page.deskewPoints8);
+        if (hitIdx !== state.hoverDeskewHandle) {
+          state.hoverDeskewHandle = hitIdx;
+          els.deskewOverlayCanvas.style.cursor = hitIdx >= 0 ? 'grab' : 'default';
+          renderDeskewOverlay(page.deskewPoints8);
+        }
+        return;
+      }
+
+      e.stopPropagation();
+      const rect = els.canvasDeskew.getBoundingClientRect();
+      const nx = Math.max(0.005, Math.min(0.995, (e.clientX - rect.left) / Math.max(1, rect.width)));
+      const ny = Math.max(0.005, Math.min(0.995, (e.clientY - rect.top) / Math.max(1, rect.height)));
+      const idx = state.activeDeskewHandle;
+
+      if (idx < 4) {
+        // Dragging one of the 4 corners: validate convex quad and shift adjacent edge midpoints by 0.5*delta
+        const oldPt = page.deskewPoints8[idx];
+        const dx = nx - oldPt.x;
+        const dy = ny - oldPt.y;
+        const candidateCorners = page.deskewPoints8.slice(0, 4).map(function (p, i) {
+          return i === idx ? { x: nx, y: ny } : { x: p.x, y: p.y };
+        });
+
+        if (Deskew.isValidQuad(candidateCorners, 0.02)) {
+          const nextPts = page.deskewPoints8.map(function (p) { return { x: p.x, y: p.y }; });
+          nextPts[idx] = { x: nx, y: ny };
+          // Adjacent midpoints for each corner: 0(TL)->4(TM),7(LM); 1(TR)->4(TM),5(RM); 2(BR)->5(RM),6(BM); 3(BL)->6(BM),7(LM)
+          const adjMap = [[4, 7], [4, 5], [5, 6], [6, 7]];
+          const adj = adjMap[idx];
+          for (let k = 0; k < adj.length; k++) {
+            const mi = adj[k];
+            nextPts[mi] = {
+              x: Math.max(0.005, Math.min(0.995, nextPts[mi].x + dx * 0.5)),
+              y: Math.max(0.005, Math.min(0.995, nextPts[mi].y + dy * 0.5))
+            };
+          }
+          page.deskewPoints8 = nextPts;
+          renderDeskewOverlay(page.deskewPoints8);
+        }
+      } else {
+        // Dragging one of the 4 edge midpoint curvature handles
+        page.deskewPoints8[idx] = { x: nx, y: ny };
+        renderDeskewOverlay(page.deskewPoints8);
+      }
+    });
+
+    function endDeskewDrag(e) {
+      if (state.activeDeskewHandle >= 0) {
+        e.stopPropagation();
+        state.activeDeskewHandle = -1;
+        els.deskewOverlayCanvas.style.cursor = state.hoverDeskewHandle >= 0 ? 'grab' : 'default';
+        const page = getActivePage();
+        if (page && page.deskewPoints8) {
+          renderDeskewOverlay(page.deskewPoints8);
+        }
+      }
+    }
+
+    els.deskewOverlayCanvas.addEventListener('pointerup', endDeskewDrag);
+    els.deskewOverlayCanvas.addEventListener('pointercancel', endDeskewDrag);
+    els.deskewOverlayCanvas.addEventListener('pointerleave', function () {
+      if (state.activeDeskewHandle < 0 && state.hoverDeskewHandle >= 0) {
+        state.hoverDeskewHandle = -1;
+        els.deskewOverlayCanvas.style.cursor = 'default';
+        const page = getActivePage();
+        if (page && page.deskewPoints8) renderDeskewOverlay(page.deskewPoints8);
+      }
+    });
+
+    window.addEventListener('resize', function () {
+      if (state.mode === 'deskew') {
+        const page = getActivePage();
+        if (page && page.deskewPoints8) renderDeskewOverlay(page.deskewPoints8);
+      }
     });
 
     // Brush Controls

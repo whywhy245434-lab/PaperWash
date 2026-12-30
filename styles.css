@@ -481,12 +481,50 @@ html, body {
   background: var(--bg-card);
   border: 1px solid var(--accent-border);
   border-radius: var(--radius-md);
-  padding: 8px 12px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  box-shadow: var(--shadow-sm);
+}
+
+.deskew-toolbar-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
   flex-wrap: wrap;
+}
+
+.deskew-mode-switch {
+  display: inline-flex;
+  background: var(--bg-subtle);
+  padding: 3px;
+  border-radius: 9px;
+  gap: 2px;
+  border: 1px solid var(--border);
+}
+
+.deskew-mode-pill {
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 5px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+  white-space: nowrap;
+}
+
+.deskew-mode-pill:hover {
+  color: var(--text-primary);
+}
+
+.deskew-mode-pill.active {
+  background: var(--bg-card);
+  color: var(--accent-hover);
   box-shadow: var(--shadow-sm);
 }
 
@@ -507,101 +545,22 @@ html, body {
   text-align: right;
 }
 
-/* Interactive 4-Corner Deskew Overlay */
+/* Interactive 8-Point Curved Surface & 4-Corner Deskew Overlay */
 .deskew-overlay {
   position: absolute;
   inset: 0;
   z-index: 12;
-  pointer-events: none;
+  pointer-events: auto;
   touch-action: none;
+  border-radius: 6px;
 }
 
-.deskew-svg {
-  position: absolute;
-  inset: 0;
+.deskew-overlay-canvas {
+  display: block;
   width: 100%;
   height: 100%;
   border-radius: 6px;
-  overflow: hidden;
-  pointer-events: none;
-}
-
-.deskew-mask {
-  fill: rgba(17, 24, 39, 0.48);
-}
-
-.deskew-grid line {
-  stroke: rgba(16, 185, 129, 0.42);
-  stroke-width: 1.5;
-  stroke-dasharray: 6 6;
-  vector-effect: non-scaling-stroke;
-}
-
-.deskew-poly {
-  fill: none;
-  stroke: #059669;
-  stroke-width: 2.5;
-  vector-effect: non-scaling-stroke;
-  filter: drop-shadow(0 0 2px rgba(255, 255, 255, 0.9));
-}
-
-.deskew-handle {
-  position: absolute;
-  width: 42px;
-  height: 42px;
-  transform: translate(-50%, -50%);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  cursor: grab;
-  pointer-events: auto;
   touch-action: none;
-  z-index: 14;
-}
-
-.deskew-handle:active,
-.deskew-handle.dragging {
-  cursor: grabbing;
-  z-index: 16;
-}
-
-.deskew-dot {
-  width: 22px;
-  height: 22px;
-  border-radius: 50%;
-  background: var(--accent);
-  border: 3px solid #ffffff;
-  box-shadow: 0 2px 8px rgba(17, 24, 39, 0.32), 0 0 0 1.5px rgba(5, 150, 105, 0.65);
-  transition: transform 0.12s ease, background-color 0.12s ease;
-}
-
-.deskew-handle:hover .deskew-dot,
-.deskew-handle.dragging .deskew-dot {
-  transform: scale(1.18);
-  background: var(--accent-hover);
-}
-
-.deskew-tag {
-  position: absolute;
-  top: -18px;
-  left: 50%;
-  transform: translateX(-50%);
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: rgba(17, 24, 39, 0.82);
-  color: #ffffff;
-  font-size: 10.5px;
-  font-weight: 600;
-  line-height: 1.4;
-  white-space: nowrap;
-  pointer-events: none;
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.22);
-}
-
-.deskew-handle[data-corner="2"] .deskew-tag,
-.deskew-handle[data-corner="3"] .deskew-tag {
-  top: auto;
-  bottom: -18px;
 }
 
 /* Drop Overlay */

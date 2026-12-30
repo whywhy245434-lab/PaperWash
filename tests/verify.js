@@ -276,8 +276,104 @@ function testDeskew() {
   console.log(`[PASS] deskew.js: 3x3 homography (<1e-4 error), bilinear warp (${warped.width}x${warped.height}), auto quad detection + safe fallback.`);
 }
 
+function testCoonsPatchCurvedDewarp() {
+  // 1. Verify evalCoonsPatch passes through all 4 corners AND all 4 curved midpoints with < 1e-6 error
+  const curvedPts8 = [
+    { x: 0.10, y: 0.14 }, // TL
+    { x: 0.90, y: 0.16 }, // TR
+    { x: 0.92, y: 0.88 }, // BR
+    { x: 0.08, y: 0.86 }, // BL
+    { x: 0.50, y: 0.06 }, // TM (arched upward!)
+    { x: 0.96, y: 0.52 }, // RM (bowed outward right)
+    { x: 0.50, y: 0.78 }, // BM (arched upward!)
+    { x: 0.04, y: 0.50 }  // LM (bowed outward left)
+  ];
+
+  const checks = [
+    { u: 0.0, v: 0.0, expected: curvedPts8[0], name: 'TL' },
+    { u: 1.0, v: 0.0, expected: curvedPts8[1], name: 'TR' },
+    { u: 1.0, v: 1.0, expected: curvedPts8[2], name: 'BR' },
+    { u: 0.0, v: 1.0, expected: curvedPts8[3], name: 'BL' },
+    { u: 0.5, v: 0.0, expected: curvedPts8[4], name: 'TM' },
+    { u: 1.0, v: 0.5, expected: curvedPts8[5], name: 'RM' },
+    { u: 0.5, v: 1.0, expected: curvedPts8[6], name: 'BM' },
+    { u: 0.0, v: 0.5, expected: curvedPts8[7], name: 'LM' }
+  ];
+
+  for (let i = 0; i < checks.length; i++) {
+    const c = checks[i];
+    const p = Deskew.evalCoonsPatch(curvedPts8, c.u, c.v);
+    const err = Math.hypot(p.x - c.expected.x, p.y - c.expected.y);
+    assert(
+      err < 1e-6,
+      `evalCoonsPatch(${c.u}, ${c.v}) [${c.name}] error too large: ${err} (got ${p.x},${p.y}, expected ${c.expected.x},${c.expected.y})`
+    );
+  }
+
+  // Verify makeDefaultPoints8 produces straight midpoints
+  const def8 = Deskew.makeDefaultPoints8(curvedPts8.slice(0, 4));
+  assert.strictEqual(def8.length, 8);
+  assert(Math.abs(def8[4].x - 0.50) < 1e-6 && Math.abs(def8[4].y - 0.15) < 1e-6, 'makeDefaultPoints8 TM mismatch');
+
+  // 2. Verify warpCurvedSurfaceBuffer flattens an arched curved line into a straight horizontal line
+  const sw = 240;
+  const sh = 240;
+  const src = new Uint8ClampedArray(sw * sh * 4);
+  // White paper background
+  src.fill(255);
+
+  // Paint a thick black ink line strictly along the Coons iso-curve v = 0.5 of `curvedPts8`
+  for (let step = 0; step <= 400; step++) {
+    const u = step / 400;
+    const p = Deskew.evalCoonsPatch(curvedPts8, u, 0.5);
+    const cx = Math.round(p.x * (sw - 1));
+    const cy = Math.round(p.y * (sh - 1));
+    for (let dy = -3; dy <= 3; dy++) {
+      for (let dx = -3; dx <= 3; dx++) {
+        const x = cx + dx;
+        const y = cy + dy;
+        if (x >= 0 && x < sw && y >= 0 && y < sh) {
+          const idx = (y * sw + x) * 4;
+          src[idx] = 15;
+          src[idx + 1] = 15;
+          src[idx + 2] = 15;
+          src[idx + 3] = 255;
+        }
+      }
+    }
+  }
+
+  const outW = 200;
+  const outH = 200;
+  const unwarped = Deskew.warpCurvedSurfaceBuffer(src, sw, sh, curvedPts8, outW, outH);
+  assert.strictEqual(unwarped.width, outW);
+  assert.strictEqual(unwarped.height, outH);
+
+  // After Coons unwarping, the arched line (which curved upward by ~20px in the source)
+  // MUST now lie straight across the middle row y = outH / 2 at left, center, and right!
+  const midRow = Math.round((outH - 1) * 0.5);
+  const sampleXs = [20, 60, 100, 140, 180];
+  for (let i = 0; i < sampleXs.length; i++) {
+    const x = sampleXs[i];
+    const idx = (midRow * outW + x) * 4;
+    assert(
+      unwarped.data[idx] < 60,
+      `Expected flattened black line at (${x}, ${midRow}), got luminance ${unwarped.data[idx]}`
+    );
+  }
+  // And pixels far above/below the middle row should be pure white paper
+  const cleanTopIdx = (30 * outW + 100) * 4;
+  assert(
+    unwarped.data[cleanTopIdx] >= 245,
+    `Expected clean white paper at (100, 30), got ${unwarped.data[cleanTopIdx]}`
+  );
+
+  console.log(`[PASS] deskew.js Coons Patch: 8/8 corners & curved midpoints (<1e-6 error), arched curve flattened straight (${outW}x${outH}).`);
+}
+
 testProcessor();
 testUnsharpMask();
 testDeskew();
+testCoonsPatchCurvedDewarp();
 testPdfExporter();
 console.log('ALL UNIT TESTS PASSED.');
